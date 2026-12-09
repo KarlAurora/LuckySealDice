@@ -580,14 +580,16 @@ func (c *LLBotIPCClient) handleInboundNotice(p *llbotInboundNotice) {
 		})
 	case "guild-removed":
 		d.ImSession.OnGroupLeave(mctx, &events.GroupLeaveEvent{
-			GroupID: groupID,
+			GroupID:    groupID,
+			UserID:     userID,
+			OperatorID: llbotFormatUserID(sealPlatform, p.OperatorID),
 		})
 	case "poke":
 		d.ImSession.OnPoke(mctx, &events.PokeEvent{
-			GroupID:  groupID,
-			SenderID: userID,
-			TargetID: ep.UserID,
-			IsGroup:  groupID != "",
+			GroupID:   groupID,
+			SenderID:  userID,
+			TargetID:  ep.UserID,
+			IsPrivate: groupID == "",
 		})
 	}
 }
@@ -655,7 +657,9 @@ func (c *LLBotIPCClient) handleDiceExecute(groupID, userID, nickname, text strin
 		return map[string]any{"handled": false, "replies": []string{}}
 	}
 
-	capture := &llbotCaptureAdapter{}
+	capture := &llbotCaptureAdapter{
+		notifyCh: make(chan struct{}, 8),
+	}
 	ep := &EndPointInfo{
 		EndPointInfoBase: EndPointInfoBase{
 			ID:           "llbot-rpc-exec",
@@ -695,6 +699,21 @@ func (c *LLBotIPCClient) handleDiceExecute(groupID, userID, nickname, text strin
 
 	beforeCmds := ep.CmdExecutedNum
 	d.ImSession.Execute(ep, msg, true)
+
+	// ReplyToSender dispatches in a goroutine via panicHandler.Once; wait briefly for delivery.
+	if ep.CmdExecutedNum > beforeCmds {
+		select {
+		case <-capture.notifyCh:
+			time.Sleep(30 * time.Millisecond)
+		case <-time.After(1 * time.Second):
+		}
+	} else {
+		select {
+		case <-capture.notifyCh:
+			time.Sleep(30 * time.Millisecond)
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
 
 	capture.mu.Lock()
 	replies := append([]string(nil), capture.replies...)

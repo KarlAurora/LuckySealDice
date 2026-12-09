@@ -353,6 +353,7 @@ type llbotCaptureAdapter struct {
 	EndPoint *EndPointInfo
 	mu       sync.Mutex
 	replies  []string
+	notifyCh chan struct{}
 }
 
 var _ PlatformAdapter = (*llbotCaptureAdapter)(nil)
@@ -364,6 +365,12 @@ func (a *llbotCaptureAdapter) appendReply(text string) {
 	a.mu.Lock()
 	a.replies = append(a.replies, text)
 	a.mu.Unlock()
+	if a.notifyCh != nil {
+		select {
+		case a.notifyCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (a *llbotCaptureAdapter) Serve() int                          { return 0 }

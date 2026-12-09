@@ -61,8 +61,9 @@ node llbot.js --plugin-dir /path/to/parent-of-LuckySealDice --plugin-hmr
 # 拉取上游 sealdice-core 并注入 go-bridge 扩展
 npm run sealdice:patch -- --clone --target .sealdice-upstream
 
-# 编译二进制（产物路径可在插件设置 binaryPath 中指定）
+# 下载内置前端资源并编译二进制（产物路径可在插件设置 binaryPath 中指定）
 cd .sealdice-upstream
+go generate ./static/...
 go build -o ../bin/sealdice-core-llbot-windows-amd64.exe .
 ```
 

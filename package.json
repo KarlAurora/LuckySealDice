@@ -36,7 +36,8 @@
     "build": "tsc -p .",
     "dev": "tsc -p . --watch",
     "test": "vitest run",
-    "sealdice:patch": "node scripts/apply-sealdice-patch.mjs"
+    "sealdice:patch": "node scripts/apply-sealdice-patch.mjs",
+    "deploy:local": "node scripts/deploy-local-llbot.mjs"
   },
   "dependencies": {
     "ws": "^8.18.0"

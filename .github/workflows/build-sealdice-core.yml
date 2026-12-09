@@ -51,6 +51,9 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: '.sealdice-upstream/go.mod'
+      - name: Download embedded SealDice WebUI assets
+        working-directory: .sealdice-upstream
+        run: go generate ./static/...
       - name: Cross-compile binary
         working-directory: .sealdice-upstream
         env:

@@ -17,8 +17,9 @@
 # 1. 自动浅克隆 sealdice-core 并应用 go-bridge 扩展与最小入口钩子
 node scripts/apply-sealdice-patch.mjs --clone --target .sealdice-upstream
 
-# 2. 编译定制版二进制
+# 2. 下载内置前端资源并编译定制版二进制
 cd .sealdice-upstream
+go generate ./static/...
 go build -o ../bin/sealdice-core-llbot-windows-amd64.exe .
 ```
 

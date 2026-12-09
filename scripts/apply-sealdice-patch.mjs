@@ -100,6 +100,40 @@ function main() {
     )
   })
 
+  // Skip interactive Win32 MessageBox / console hiding in headless LLBot embedded mode
+  patchFileOnce(mainGo, 'tempDirWarn-llbot-guard', (content) => {
+    const anchor = /if strings\.HasPrefix\(cwd, os\.TempDir\(\)\) \{/
+    if (!anchor.test(content)) return content
+    return content.replace(
+      anchor,
+      `// tempDirWarn-llbot-guard\n\tif strings.HasPrefix(cwd, os.TempDir()) && opts.LLBotIPC == "" && os.Getenv("LLBOT_EMBEDDED") != "1" {`,
+    )
+  })
+
+  patchFileOnce(mainGo, 'hideWindow-llbot-guard', (content) => {
+    const anchor = /if !opts\.ShowConsole \|\| opts\.MultiInstanceOnWindows \{/
+    if (!anchor.test(content)) return content
+    return content.replace(
+      anchor,
+      `// hideWindow-llbot-guard\n\tif (!opts.ShowConsole || opts.MultiInstanceOnWindows) && opts.LLBotIPC == "" && os.Getenv("LLBOT_EMBEDDED") != "1" {`,
+    )
+  })
+
+  // Guard systray.SetTooltip 5s ticker on Windows/macOS when running headless without trayInit
+  for (const trayFile of ['tray_windows.go', 'tray_darwin.go']) {
+    const fullTrayPath = path.join(opts.target, trayFile)
+    if (existsSync(fullTrayPath)) {
+      patchFileOnce(fullTrayPath, 'llbot-no-systray-tooltip', (content) => {
+        const anchor = /if systrayQuited \{/
+        if (!anchor.test(content)) return content
+        return content.replace(
+          anchor,
+          `// llbot-no-systray-tooltip\n\t\t\tif systrayQuited || os.Getenv("LLBOT_EMBEDDED") == "1" {`,
+        )
+      })
+    }
+  }
+
   // 3. Patch dice/im_session.go: register "llbot" protocol deserialization in EndPointInfo.UnmarshalYAML
   const imSessionGo = path.join(opts.target, 'dice/im_session.go')
   patchFileOnce(imSessionGo, 'PlatformAdapterLLBot', (content) => {

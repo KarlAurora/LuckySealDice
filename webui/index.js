@@ -51,6 +51,7 @@ function SealDiceDashboardCard() {
 
   const runtime = data.runtime || {}
   const stateLabel = STATE_LABELS[runtime.state] || runtime.state || '未知'
+  const panelHref = ctx.pageHref('panel')
 
   return h(
     'div',
@@ -76,9 +77,15 @@ function SealDiceDashboardCard() {
     h(
       'a',
       {
-        href: ctx.pageHref('panel'),
+        href: panelHref,
         className: 'btn-glass',
         style: { textAlign: 'center', textDecoration: 'none', marginTop: 4 },
+        onClick: (e) => {
+          if (panelHref && panelHref.includes('#')) {
+            e.preventDefault()
+            window.location.hash = panelHref.slice(panelHref.indexOf('#'))
+          }
+        },
       },
       '打开海豹管理面板',
     ),
@@ -93,12 +100,15 @@ function SealDicePanelPage() {
   const [rollExpr, setRollExpr] = useState('1d100')
   const [rollOutput, setRollOutput] = useState('')
   const [logs, setLogs] = useState([])
+  const [iframeSrc, setIframeSrc] = useState('')
+  const [iframeErr, setIframeErr] = useState('')
 
   const control = async (action) => {
     setBusy(true)
     try {
       await ctx.api(`/api/lucky-sealdice/control/${action}`, { method: 'POST' })
       ctx.toast(`已执行 ${action}`, 'success')
+      setIframeSrc('')
       await refresh()
     } catch (err) {
       ctx.toast(err instanceof Error ? err.message : String(err), 'error')
@@ -114,7 +124,11 @@ function SealDicePanelPage() {
         method: 'POST',
         body: { expr: rollExpr.trim() },
       })
-      setRollOutput(res.ok ? `${res.detail || res.result}` : `错误：${res.error || '执行失败'}`)
+      setRollOutput(
+        res.ok
+          ? `${res.detail ? `${res.detail} => ` : ''}${res.result}`
+          : `错误：${res.error || '执行失败'}`,
+      )
     } catch (err) {
       setRollOutput(`调用失败：${err instanceof Error ? err.message : String(err)}`)
     }
@@ -129,6 +143,17 @@ function SealDicePanelPage() {
     }
   }, [ctx])
 
+  const openNativeWebUI = useCallback(async () => {
+    setIframeErr('')
+    try {
+      const res = await ctx.api('/api/lucky-sealdice/ui-session', { method: 'POST' })
+      const resolved = ctx.url ? ctx.url(res.authPath) : res.authPath
+      setIframeSrc(resolved)
+    } catch (err) {
+      setIframeErr(err instanceof Error ? err.message : String(err))
+    }
+  }, [ctx])
+
   useEffect(() => {
     if (tab === 'logs') void loadLogs()
   }, [tab, loadLogs])
@@ -137,21 +162,25 @@ function SealDicePanelPage() {
   const core = data?.core || null
   const proxyEnabled = Boolean(data?.proxyEnabled)
   const stateLabel = STATE_LABELS[runtime.state] || runtime.state || '读取中'
-  const iframeSrc = ctx.authUrl('/api/lucky-sealdice/ui/')
+
+  useEffect(() => {
+    if (tab === 'webui' && proxyEnabled && runtime.state === 'running' && !iframeSrc) {
+      void openNativeWebUI()
+    }
+  }, [tab, proxyEnabled, runtime.state, iframeSrc, openNativeWebUI])
 
   return h(
     'div',
     { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
     error
-      ? h(StatusNotice, { type: 'error', title: '连接插件后端失败', message: error })
+      ? h(StatusNotice, null, `连接插件后端失败：${error}`)
       : null,
     runtime.lastError
-      ? h(StatusNotice, {
-          type: 'warning',
-          title: '海豹核心提示',
-          message: runtime.lastError,
-          action: { label: '前往设置', page: 'settings' },
-        })
+      ? h(
+          StatusNotice,
+          { action: '前往设置', page: 'settings' },
+          `海豹核心提示：${runtime.lastError}`,
+        )
       : null,
     h(
       'div',
@@ -282,17 +311,48 @@ function SealDicePanelPage() {
       : null,
     tab === 'webui'
       ? proxyEnabled && runtime.state === 'running'
-        ? h('iframe', {
-            src: iframeSrc,
-            title: 'SealDice WebUI',
-            style: {
-              width: '100%',
-              height: '72vh',
-              border: '1px solid rgba(128,128,128,0.2)',
-              borderRadius: 12,
-              background: '#fff',
-            },
-          })
+        ? h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+            iframeErr
+              ? h(StatusNotice, null, `加载原生控制台失败：${iframeErr}`)
+              : null,
+            h(
+              'div',
+              { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+              h(
+                'button',
+                { type: 'button', className: 'btn-glass', onClick: () => void openNativeWebUI() },
+                '刷新控制台',
+              ),
+              iframeSrc
+                ? h(
+                    'a',
+                    {
+                      href: iframeSrc,
+                      target: '_blank',
+                      rel: 'noreferrer',
+                      className: 'btn-glass',
+                      style: { textDecoration: 'none' },
+                    },
+                    '新窗口打开',
+                  )
+                : null,
+            ),
+            iframeSrc
+              ? h('iframe', {
+                  src: iframeSrc,
+                  title: 'SealDice WebUI',
+                  style: {
+                    width: '100%',
+                    height: '72vh',
+                    border: '1px solid rgba(128,128,128,0.2)',
+                    borderRadius: 12,
+                    background: '#fff',
+                  },
+                })
+              : h('p', { className: 'text-theme-muted' }, '正在初始化海豹控制台会话…'),
+          )
         : h(
             'div',
             { className: 'card', style: { padding: 20 } },
