@@ -1,0 +1,88 @@
+{
+  "name": "luckylillia-plugin-sealdice",
+  "version": "0.1.0",
+  "description": "将 SealDice (sealdice-core) 海豹骰核心以专用 IPC 适配器形式深度接入 LuckyLilliaBot 统一管理与调用",
+  "author": "KarlAurora",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./types": {
+      "types": "./lib/types.d.ts",
+      "default": "./lib/types.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "webui",
+    "README.md"
+  ],
+  "keywords": [
+    "luckylillia-plugin",
+    "sealdice",
+    "trpg",
+    "dice"
+  ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "dev": "tsc -p . --watch",
+    "test": "vitest run",
+    "sealdice:patch": "node scripts/apply-sealdice-patch.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "peerDependencies": {
+    "@luckylillia-dev/plugin-sdk": "^1.2.0"
+  },
+  "devDependencies": {
+    "@cordisjs/plugin-timer": "^1.1.4",
+    "@luckylillia-dev/plugin-sdk": "^1.2.0",
+    "@satorijs/element": "^3.2.0",
+    "@satorijs/protocol": "^1.7.0",
+    "@types/node": "^24.12.0",
+    "@types/ws": "^8.5.14",
+    "cordis": "4.0.0-rc.11",
+    "schemastery": "^3.18.0",
+    "typescript": "^5.8.3",
+    "vitest": "^4.1.11"
+  },
+  "llbot": {
+    "title": {
+      "zh": "海豹骰核心 (LuckySealDice)",
+      "en": "LuckySealDice (SealDice Core)"
+    },
+    "description": {
+      "zh": "托管定制版 sealdice-core，通过本地双向 JSON-RPC IPC 适配器接入 LuckyLilliaBot，统一管理多平台账号、消息链路、WebUI 与骰点服务。",
+      "en": "Managed sealdice-core sidecar bridged via loopback JSON-RPC 2.0 PlatformAdapterLLBot for unified account, middleware, WebUI, and dice service integration."
+    },
+    "category": "chat",
+    "icon": "dice-5",
+    "webui": "webui/index.js",
+    "details": "README.md",
+    "service": {
+      "required": [
+        "bots",
+        "http"
+      ],
+      "optional": [
+        "webuiServer"
+      ],
+      "implements": [
+        "sealdice"
+      ],
+      "labels": {
+        "sealdice": "海豹骰核心服务"
+      }
+    }
+  }
+}

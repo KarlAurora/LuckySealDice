@@ -4,13 +4,14 @@ node_modules/
 # Build outputs
 lib/
 dist/
-webui/
 *.tsbuildinfo
 
 # Local runtime & downloaded binaries
 data/
 .cache/
 bin/
+dist-bin/
+.sealdice-upstream/
 *.exe
 *.dll
 *.so

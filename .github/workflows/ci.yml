@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  plugin-node:
+    name: Plugin Test & Build (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - run: npm install
+      - run: npm test
+      - run: npm run build
+
+  verify-go-bridge:
+    name: Verify SealDice Go Bridge Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply go-bridge overlay onto upstream sealdice-core
+        run: node scripts/apply-sealdice-patch.mjs --clone --target .sealdice-upstream
+      - name: Setup Go from upstream go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: '.sealdice-upstream/go.mod'
+      - name: Compile patched sealdice-core
+        working-directory: .sealdice-upstream
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./dice/...
+          go build -o sealdice-core-llbot .
