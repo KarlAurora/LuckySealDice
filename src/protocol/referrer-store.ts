@@ -1,5 +1,12 @@
 import { randomBytes } from 'node:crypto'
 
+const DEFAULT_TTL_SEC = 600
+const DEFAULT_MAX_SIZE = 2000
+const MIN_TTL_MS = 1_000
+const MS_PER_SECOND = 1_000
+const KEY_RANDOM_BYTES = 8
+const KEY_PREFIX = 'ref_'
+
 export interface ReferrerRecord {
   botSid: string
   channelId: string
@@ -16,16 +23,17 @@ export class ReferrerStore {
   private readonly maxSize: number
   private readonly ttlMs: number
 
-  constructor(ttlSec = 600, maxSize = 2000) {
-    this.ttlMs = Math.max(1_000, ttlSec * 1_000)
+  constructor(ttlSec = DEFAULT_TTL_SEC, maxSize = DEFAULT_MAX_SIZE) {
+    this.ttlMs = Math.max(MIN_TTL_MS, ttlSec * MS_PER_SECOND)
     this.maxSize = maxSize
   }
 
+  /** Store a platform referrer object and return its opaque lookup key. */
   save(botSid: string, channelId: string, referrer: unknown): string | undefined {
     if (referrer === undefined || referrer === null) return undefined
     this.prune()
 
-    const key = `ref_${randomBytes(8).toString('hex')}`
+    const key = `${KEY_PREFIX}${randomBytes(KEY_RANDOM_BYTES).toString('hex')}`
     this.entries.set(key, {
       botSid,
       channelId,
@@ -41,6 +49,7 @@ export class ReferrerStore {
     return key
   }
 
+  /** Retrieve a previously stored referrer object if unexpired and owned by `botSid`. */
   get(key: string | undefined, botSid?: string): unknown {
     if (!key) return undefined
     const record = this.entries.get(key)
@@ -53,20 +62,18 @@ export class ReferrerStore {
     return record.referrer
   }
 
+  /** Remove all expired referrer entries. */
   prune(): void {
-    const now = Date.now()
+    const nowMs = Date.now()
     for (const [key, record] of this.entries.entries()) {
-      if (now > record.expiresAt) {
+      if (nowMs > record.expiresAt) {
         this.entries.delete(key)
       }
     }
   }
 
+  /** Drop all cached referrer entries. */
   clear(): void {
     this.entries.clear()
-  }
-
-  get size(): number {
-    return this.entries.size
   }
 }

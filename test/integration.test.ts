@@ -98,7 +98,7 @@ describe('LuckySealDice integration (Option B IPC)', () => {
             JSON.stringify({
               jsonrpc: '2.0',
               id: msg.id,
-              result: { handled: true, replyCount: 1 },
+              result: { isHandled: true, replyCount: 1 },
             }),
           )
         } else {
@@ -106,7 +106,7 @@ describe('LuckySealDice integration (Option B IPC)', () => {
             JSON.stringify({
               jsonrpc: '2.0',
               id: msg.id,
-              result: { handled: false, replyCount: 0 },
+              result: { isHandled: false, replyCount: 0 },
             }),
           )
         }
@@ -115,7 +115,7 @@ describe('LuckySealDice integration (Option B IPC)', () => {
           JSON.stringify({
             jsonrpc: '2.0',
             id: msg.id,
-            result: { ok: true, result: '18', detail: '3d6=18', value: 18 },
+            result: { isOk: true, result: '18', detail: '3d6=18', value: 18 },
           }),
         )
       }
@@ -129,7 +129,7 @@ describe('LuckySealDice integration (Option B IPC)', () => {
       webuiAddr: '127.0.0.1:13211',
       capabilities: ['sync-execute', 'forward', 'referrer', 'dice-roll'],
     })
-    expect(hello.ok).toBe(true)
+    expect(hello.isOk).toBe(true)
     expect(hello.bots).toHaveLength(1)
     expect(hello.bots[0].sid).toBe('ntqq:100001')
     expect(service.isReady).toBe(true)
@@ -155,6 +155,6 @@ describe('LuckySealDice integration (Option B IPC)', () => {
 
     // 4. Other LLBot plugins can call ctx.sealdice.roll() directly
     const roll = await app.ctx.sealdice.roll('3d6')
-    expect(roll).toEqual({ ok: true, result: '18', detail: '3d6=18', value: 18 })
+    expect(roll).toEqual({ isOk: true, result: '18', detail: '3d6=18', value: 18 })
   })
 })

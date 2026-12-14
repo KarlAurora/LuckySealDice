@@ -1,11 +1,31 @@
 package dice
 
 import (
-	"fmt"
 	"sync"
 	"sync/atomic"
 
 	"sealdice-core/message"
+)
+
+const (
+	llbotProtocolType = "llbot"
+
+	targetTypeGroup   = "group"
+	targetTypePrivate = "private"
+
+	rpcActionSendMessage  = "action.sendMessage"
+	rpcActionSendForward  = "action.sendForward"
+	rpcActionSendFile     = "action.sendFile"
+	rpcActionSetGroupCard = "action.setGroupCard"
+	rpcActionQuitGroup    = "action.quitGroup"
+	rpcActionMemberBan    = "action.memberBan"
+	rpcActionMemberKick   = "action.memberKick"
+	rpcActionGetGroupInfo = "action.getGroupInfo"
+	rpcActionEditMessage  = "action.editMessage"
+	rpcActionRecallMsg    = "action.recallMessage"
+
+	// Bound referrer cache size per adapter to prevent unbounded memory growth across long runs.
+	maxReferrersPerAdapter = 2048
 )
 
 type llbotExecScope struct {
@@ -23,9 +43,13 @@ type PlatformAdapterLLBot struct {
 
 	client *LLBotIPCClient `json:"-" yaml:"-"`
 
+	// execMu serializes Execute() calls per bot adapter so activeScope and CmdExecutedNum
+	// never cross-talk when concurrent inbound RPC frames arrive on the same bot.
+	execMu      sync.Mutex
 	scopeMu     sync.RWMutex
 	activeScope *llbotExecScope
 	refByTarget map[string]string
+	refOrder    []string
 }
 
 var (
@@ -33,15 +57,28 @@ var (
 	_ forwardMsgSender = (*PlatformAdapterLLBot)(nil)
 )
 
+func (pa *PlatformAdapterLLBot) storeReferrerLocked(targetKey, referrerKey string) {
+	if pa.refByTarget == nil {
+		pa.refByTarget = make(map[string]string)
+	}
+	if _, exists := pa.refByTarget[targetKey]; !exists {
+		pa.refOrder = append(pa.refOrder, targetKey)
+	}
+	pa.refByTarget[targetKey] = referrerKey
+
+	for len(pa.refByTarget) > maxReferrersPerAdapter && len(pa.refOrder) > 0 {
+		evictedKey := pa.refOrder[0]
+		pa.refOrder = pa.refOrder[1:]
+		delete(pa.refByTarget, evictedKey)
+	}
+}
+
 func (pa *PlatformAdapterLLBot) beginExec(targetKey, referrerKey string) *llbotExecScope {
 	scope := &llbotExecScope{referrerKey: referrerKey}
 	pa.scopeMu.Lock()
 	pa.activeScope = scope
 	if referrerKey != "" && targetKey != "" {
-		if pa.refByTarget == nil {
-			pa.refByTarget = make(map[string]string)
-		}
-		pa.refByTarget[targetKey] = referrerKey
+		pa.storeReferrerLocked(targetKey, referrerKey)
 	}
 	pa.scopeMu.Unlock()
 	return scope
@@ -59,40 +96,74 @@ func (pa *PlatformAdapterLLBot) endExec(scope *llbotExecScope) int64 {
 func (pa *PlatformAdapterLLBot) recordReplyAndReferrer(targetKey string) string {
 	pa.scopeMu.RLock()
 	scope := pa.activeScope
-	ref := ""
+	referrerKey := ""
 	if scope != nil {
 		scope.replyCount.Add(1)
-		ref = scope.referrerKey
+		referrerKey = scope.referrerKey
 	}
-	if ref == "" && targetKey != "" && pa.refByTarget != nil {
-		ref = pa.refByTarget[targetKey]
+	if referrerKey == "" && targetKey != "" && pa.refByTarget != nil {
+		referrerKey = pa.refByTarget[targetKey]
 	}
 	pa.scopeMu.RUnlock()
-	return ref
+	return referrerKey
 }
 
-func (pa *PlatformAdapterLLBot) Serve() int {
-	// Managed by LLBotIPCClient lifecycle; no standalone loop required.
-	if pa.EndPoint != nil && pa.client != nil && pa.client.IsConnected() {
-		pa.EndPoint.State = StateConnected
+func (pa *PlatformAdapterLLBot) withEndpointStateLock(fn func()) {
+	if pa.client != nil {
+		pa.client.withEndpointLock(fn)
+		return
 	}
+	fn()
+}
+
+func (pa *PlatformAdapterLLBot) logWarnf(format string, args ...any) {
+	if pa.EndPoint != nil && pa.EndPoint.Session != nil && pa.EndPoint.Session.Parent != nil && pa.EndPoint.Session.Parent.Logger != nil {
+		pa.EndPoint.Session.Parent.Logger.Warnf(format, args...)
+	}
+}
+
+func (pa *PlatformAdapterLLBot) callAction(method string, params map[string]any, result any) error {
+	if pa.client == nil {
+		return nil
+	}
+	return pa.client.Call(method, params, result)
+}
+
+func extractLLBotChannelID(ctx *MsgContext) string {
+	if ctx != nil && ctx.Group != nil {
+		return llbotExtractRawID(ctx.Group.GroupID)
+	}
+	return ""
+}
+
+// Serve satisfies PlatformAdapter; lifecycle is driven by LLBotIPCClient instead of a per-adapter loop.
+func (pa *PlatformAdapterLLBot) Serve() int {
+	pa.withEndpointStateLock(func() {
+		if pa.EndPoint != nil && pa.client != nil && pa.client.IsConnected() {
+			pa.EndPoint.State = StateConnected
+		}
+	})
 	return 0
 }
 
+// DoRelogin reports whether the backing IPC connection to LuckyLilliaBot is active.
 func (pa *PlatformAdapterLLBot) DoRelogin() bool {
 	return pa.client != nil && pa.client.IsConnected()
 }
 
+// SetEnable updates the endpoint's enabled flag and connection state safely under the endpoint lock.
 func (pa *PlatformAdapterLLBot) SetEnable(enable bool) {
-	if pa.EndPoint == nil {
-		return
-	}
-	pa.EndPoint.Enable = enable
-	if enable && pa.client != nil && pa.client.IsConnected() {
-		pa.EndPoint.State = StateConnected
-	} else {
-		pa.EndPoint.State = StateDisconnected
-	}
+	pa.withEndpointStateLock(func() {
+		if pa.EndPoint == nil {
+			return
+		}
+		pa.EndPoint.Enable = enable
+		if enable && pa.client != nil && pa.client.IsConnected() {
+			pa.EndPoint.State = StateConnected
+		} else {
+			pa.EndPoint.State = StateDisconnected
+		}
+	})
 }
 
 func (pa *PlatformAdapterLLBot) notifyMessageSent(ctx *MsgContext, msgType, targetID, text, flag string) {
@@ -109,10 +180,62 @@ func (pa *PlatformAdapterLLBot) notifyMessageSent(ctx *MsgContext, msgType, targ
 			IsRobot:  true,
 		},
 	}
-	if msgType == "group" {
+	if msgType == targetTypeGroup {
 		msg.GroupID = targetID
 	}
 	pa.EndPoint.Session.OnMessageSend(ctx, msg, flag)
+}
+
+func normalizeCommandInfoForWire(commandInfo any, shouldStripHiddenItems bool) any {
+	infoMap, ok := commandInfo.(map[string]any)
+	if !ok {
+		return commandInfo
+	}
+	normalized := make(map[string]any, len(infoMap))
+	for key, value := range infoMap {
+		if shouldStripHiddenItems && key == "items" {
+			continue
+		}
+		if key == "hide" {
+			normalized["isHidden"] = value
+			continue
+		}
+		normalized[key] = value
+	}
+	if shouldStripHiddenItems {
+		normalized["isHidden"] = true
+	}
+	return normalized
+}
+
+func buildLLBotActionMeta(ctx *MsgContext, targetType string) map[string]any {
+	if ctx == nil {
+		return nil
+	}
+	meta := make(map[string]any, 5)
+	if ctx.CommandHideFlag != "" {
+		meta["commandHideFlag"] = ctx.CommandHideFlag
+	}
+	if ctx.Player != nil && ctx.Player.Name != "" {
+		meta["playerName"] = ctx.Player.Name
+	}
+	if ctx.Group != nil {
+		if ctx.Group.GroupName != "" {
+			meta["groupName"] = ctx.Group.GroupName
+		}
+		if ctx.Group.System != "" {
+			meta["ruleSystem"] = ctx.Group.System
+		}
+	}
+	if ctx.CommandInfo != nil {
+		// Never leak hidden roll item values alongside the public group notice.
+		isHiddenGroupNotice := targetType == targetTypeGroup && ctx.CommandHideFlag != ""
+		meta["commandInfo"] = normalizeCommandInfoForWire(ctx.CommandInfo, isHiddenGroupNotice)
+	}
+	if len(meta) == 0 {
+		return nil
+	}
+	return meta
 }
 
 func (pa *PlatformAdapterLLBot) sendAction(
@@ -133,7 +256,6 @@ func (pa *PlatformAdapterLLBot) sendAction(
 		"botSid":     pa.BotSid,
 		"targetType": targetType,
 		"targetId":   rawTarget,
-		"flag":       flag,
 	}
 	if text != "" {
 		params["text"] = text
@@ -144,33 +266,42 @@ func (pa *PlatformAdapterLLBot) sendAction(
 	if referrerKey != "" {
 		params["referrerKey"] = referrerKey
 	}
+	if meta := buildLLBotActionMeta(ctx, targetType); meta != nil {
+		params["meta"] = meta
+	}
 
 	var resp struct {
-		MessageIDs []string `json:"messageIds"`
+		FinalText string `json:"finalText"`
 	}
-	if err := pa.client.Call("action.sendMessage", params, &resp); err != nil {
-		if pa.EndPoint != nil && pa.EndPoint.Session != nil && pa.EndPoint.Session.Parent != nil {
-			pa.EndPoint.Session.Parent.Logger.Warnf("[LLBot] action.sendMessage failed: %v", err)
-		}
+	if err := pa.callAction(rpcActionSendMessage, params, &resp); err != nil {
+		pa.logWarnf("[LLBot] %s failed: %v", rpcActionSendMessage, err)
 		return
 	}
-	pa.notifyMessageSent(ctx, targetType, targetID, text, flag)
+	loggedText := text
+	if resp.FinalText != "" {
+		loggedText = resp.FinalText
+	}
+	pa.notifyMessageSent(ctx, targetType, targetID, loggedText, flag)
 }
 
+// SendToPerson sends a plain text message to a private user via LLBot.
 func (pa *PlatformAdapterLLBot) SendToPerson(ctx *MsgContext, userID string, text string, flag string) {
-	pa.sendAction(ctx, "private", userID, text, nil, flag)
+	pa.sendAction(ctx, targetTypePrivate, userID, text, nil, flag)
 }
 
+// SendToGroup sends a plain text message to a group via LLBot.
 func (pa *PlatformAdapterLLBot) SendToGroup(ctx *MsgContext, groupID string, text string, flag string) {
-	pa.sendAction(ctx, "group", groupID, text, nil, flag)
+	pa.sendAction(ctx, targetTypeGroup, groupID, text, nil, flag)
 }
 
+// SendSegmentToGroup sends rich message segments to a group via LLBot.
 func (pa *PlatformAdapterLLBot) SendSegmentToGroup(ctx *MsgContext, groupID string, msg []message.IMessageElement, flag string) {
-	pa.sendAction(ctx, "group", groupID, "", sealElementsToLLBotWire(msg), flag)
+	pa.sendAction(ctx, targetTypeGroup, groupID, "", sealElementsToLLBotWire(msg), flag)
 }
 
+// SendSegmentToPerson sends rich message segments to a private user via LLBot.
 func (pa *PlatformAdapterLLBot) SendSegmentToPerson(ctx *MsgContext, userID string, msg []message.IMessageElement, flag string) {
-	pa.sendAction(ctx, "private", userID, "", sealElementsToLLBotWire(msg), flag)
+	pa.sendAction(ctx, targetTypePrivate, userID, "", sealElementsToLLBotWire(msg), flag)
 }
 
 func (pa *PlatformAdapterLLBot) sendForward(targetType, targetID string, nodes []forwardNode) bool {
@@ -181,11 +312,11 @@ func (pa *PlatformAdapterLLBot) sendForward(targetType, targetID string, nodes [
 	referrerKey := pa.recordReplyAndReferrer(targetType + ":" + rawTarget)
 
 	wireNodes := make([]map[string]string, 0, len(nodes))
-	for _, n := range nodes {
+	for _, node := range nodes {
 		wireNodes = append(wireNodes, map[string]string{
-			"name":    n.Data.Name,
-			"uin":     n.Data.Uin,
-			"content": n.Data.Content,
+			"name":    node.Data.Name,
+			"uin":     node.Data.Uin,
+			"content": node.Data.Content,
 		})
 	}
 	params := map[string]any{
@@ -199,57 +330,55 @@ func (pa *PlatformAdapterLLBot) sendForward(targetType, targetID string, nodes [
 	}
 
 	var resp struct {
-		OK bool `json:"ok"`
+		IsOk bool `json:"isOk"`
 	}
-	if err := pa.client.Call("action.sendForward", params, &resp); err != nil {
+	if err := pa.callAction(rpcActionSendForward, params, &resp); err != nil {
 		return false
 	}
-	return resp.OK
+	return resp.IsOk
 }
 
+// SendGroupForwardMsg sends a merged forward message to a group.
 func (pa *PlatformAdapterLLBot) SendGroupForwardMsg(_ *MsgContext, groupID string, nodes []forwardNode) bool {
-	return pa.sendForward("group", groupID, nodes)
+	return pa.sendForward(targetTypeGroup, groupID, nodes)
 }
 
+// SendPrivateForwardMsg sends a merged forward message to a private user.
 func (pa *PlatformAdapterLLBot) SendPrivateForwardMsg(_ *MsgContext, userID string, nodes []forwardNode) bool {
-	return pa.sendForward("private", userID, nodes)
+	return pa.sendForward(targetTypePrivate, userID, nodes)
 }
 
-func (pa *PlatformAdapterLLBot) SendFileToPerson(_ *MsgContext, userID string, path string, _ string) {
+func (pa *PlatformAdapterLLBot) sendFile(targetType, targetID, filePath string) {
 	if pa.client == nil {
 		return
 	}
-	rawTarget := llbotExtractRawID(userID)
-	referrerKey := pa.recordReplyAndReferrer("private:" + rawTarget)
-	_ = pa.client.Call("action.sendFile", map[string]any{
+	rawTarget := llbotExtractRawID(targetID)
+	referrerKey := pa.recordReplyAndReferrer(targetType + ":" + rawTarget)
+	_ = pa.callAction(rpcActionSendFile, map[string]any{
 		"botSid":      pa.BotSid,
-		"targetType":  "private",
+		"targetType":  targetType,
 		"targetId":    rawTarget,
-		"path":        path,
+		"path":        filePath,
 		"referrerKey": referrerKey,
 	}, nil)
 }
 
-func (pa *PlatformAdapterLLBot) SendFileToGroup(_ *MsgContext, groupID string, path string, _ string) {
-	if pa.client == nil {
-		return
-	}
-	rawTarget := llbotExtractRawID(groupID)
-	referrerKey := pa.recordReplyAndReferrer("group:" + rawTarget)
-	_ = pa.client.Call("action.sendFile", map[string]any{
-		"botSid":      pa.BotSid,
-		"targetType":  "group",
-		"targetId":    rawTarget,
-		"path":        path,
-		"referrerKey": referrerKey,
-	}, nil)
+// SendFileToPerson uploads a local or remote file to a private user.
+func (pa *PlatformAdapterLLBot) SendFileToPerson(_ *MsgContext, userID string, filePath string, _ string) {
+	pa.sendFile(targetTypePrivate, userID, filePath)
 }
 
+// SendFileToGroup uploads a local or remote file to a group.
+func (pa *PlatformAdapterLLBot) SendFileToGroup(_ *MsgContext, groupID string, filePath string, _ string) {
+	pa.sendFile(targetTypeGroup, groupID, filePath)
+}
+
+// SetGroupCardName updates the sender's group nickname card via LLBot.
 func (pa *PlatformAdapterLLBot) SetGroupCardName(ctx *MsgContext, name string) {
-	if pa.client == nil || ctx == nil || ctx.Group == nil || ctx.Player == nil {
+	if ctx == nil || ctx.Group == nil || ctx.Player == nil {
 		return
 	}
-	_ = pa.client.Call("action.setGroupCard", map[string]any{
+	_ = pa.callAction(rpcActionSetGroupCard, map[string]any{
 		"botSid":   pa.BotSid,
 		"groupId":  llbotExtractRawID(ctx.Group.GroupID),
 		"userId":   llbotExtractRawID(ctx.Player.UserID),
@@ -257,155 +386,75 @@ func (pa *PlatformAdapterLLBot) SetGroupCardName(ctx *MsgContext, name string) {
 	}, nil)
 }
 
-func (pa *PlatformAdapterLLBot) QuitGroup(_ *MsgContext, id string) {
-	if pa.client == nil {
-		return
-	}
-	_ = pa.client.Call("action.quitGroup", map[string]any{
+// QuitGroup leaves the specified group via LLBot.
+func (pa *PlatformAdapterLLBot) QuitGroup(_ *MsgContext, groupID string) {
+	_ = pa.callAction(rpcActionQuitGroup, map[string]any{
 		"botSid":  pa.BotSid,
-		"groupId": llbotExtractRawID(id),
+		"groupId": llbotExtractRawID(groupID),
 	}, nil)
 }
 
-func (pa *PlatformAdapterLLBot) MemberBan(groupID string, userID string, duration int64) {
-	if pa.client == nil {
-		return
-	}
-	_ = pa.client.Call("action.memberBan", map[string]any{
+// MemberBan mutes a group member for the specified duration in seconds.
+func (pa *PlatformAdapterLLBot) MemberBan(groupID string, userID string, durationSec int64) {
+	_ = pa.callAction(rpcActionMemberBan, map[string]any{
 		"botSid":      pa.BotSid,
 		"groupId":     llbotExtractRawID(groupID),
 		"userId":      llbotExtractRawID(userID),
-		"durationSec": duration,
+		"durationSec": durationSec,
 	}, nil)
 }
 
+// MemberKick removes a member from the specified group.
 func (pa *PlatformAdapterLLBot) MemberKick(groupID string, userID string) {
-	if pa.client == nil {
-		return
-	}
-	_ = pa.client.Call("action.memberKick", map[string]any{
+	_ = pa.callAction(rpcActionMemberKick, map[string]any{
 		"botSid":  pa.BotSid,
 		"groupId": llbotExtractRawID(groupID),
 		"userId":  llbotExtractRawID(userID),
 	}, nil)
 }
 
+// GetGroupInfoAsync fetches and caches the group's display name asynchronously.
 func (pa *PlatformAdapterLLBot) GetGroupInfoAsync(groupID string) {
 	if pa.client == nil || pa.EndPoint == nil || pa.EndPoint.Session == nil || pa.EndPoint.Session.Parent == nil {
 		return
 	}
-	d := pa.EndPoint.Session.Parent
+	diceInstance := pa.EndPoint.Session.Parent
 	rawGroupID := llbotExtractRawID(groupID)
 	go func() {
 		var resp struct {
-			GroupID   string `json:"groupId"`
 			GroupName string `json:"groupName"`
 		}
-		if err := pa.client.Call("action.getGroupInfo", map[string]any{
+		if err := pa.callAction(rpcActionGetGroupInfo, map[string]any{
 			"botSid":  pa.BotSid,
 			"groupId": rawGroupID,
 		}, &resp); err != nil {
 			return
 		}
-		if resp.GroupName != "" && d.Parent != nil {
-			d.Parent.GroupNameCache.Store(groupID, &GroupNameCacheItem{Name: resp.GroupName})
+		if resp.GroupName != "" && diceInstance.Parent != nil {
+			diceInstance.Parent.GroupNameCache.Store(groupID, &GroupNameCacheItem{Name: resp.GroupName})
 			if grp, ok := pa.EndPoint.Session.ServiceAtNew.Load(groupID); ok && grp != nil {
 				grp.GroupName = resp.GroupName
-				grp.MarkDirty(d)
+				grp.MarkDirty(diceInstance)
 			}
 		}
 	}()
 }
 
+// EditMessage edits an already-sent message when supported by the underlying LLBot platform.
 func (pa *PlatformAdapterLLBot) EditMessage(ctx *MsgContext, msgID, text string) {
-	if pa.client == nil {
-		return
-	}
-	channelID := ""
-	if ctx != nil && ctx.Group != nil {
-		channelID = llbotExtractRawID(ctx.Group.GroupID)
-	}
-	_ = pa.client.Call("action.editMessage", map[string]any{
+	_ = pa.callAction(rpcActionEditMessage, map[string]any{
 		"botSid":    pa.BotSid,
-		"channelId": channelID,
+		"channelId": extractLLBotChannelID(ctx),
 		"messageId": msgID,
 		"text":      text,
 	}, nil)
 }
 
+// RecallMessage recalls an already-sent message via LLBot.
 func (pa *PlatformAdapterLLBot) RecallMessage(ctx *MsgContext, msgID string) {
-	if pa.client == nil {
-		return
-	}
-	channelID := ""
-	if ctx != nil && ctx.Group != nil {
-		channelID = llbotExtractRawID(ctx.Group.GroupID)
-	}
-	_ = pa.client.Call("action.recallMessage", map[string]any{
+	_ = pa.callAction(rpcActionRecallMsg, map[string]any{
 		"botSid":    pa.BotSid,
-		"channelId": channelID,
+		"channelId": extractLLBotChannelID(ctx),
 		"messageId": msgID,
 	}, nil)
-}
-
-// llbotCaptureAdapter is a lightweight in-memory adapter used by `dice.execute` service calls.
-type llbotCaptureAdapter struct {
-	EndPoint *EndPointInfo
-	mu       sync.Mutex
-	replies  []string
-	notifyCh chan struct{}
-}
-
-var _ PlatformAdapter = (*llbotCaptureAdapter)(nil)
-
-func (a *llbotCaptureAdapter) appendReply(text string) {
-	if text == "" {
-		return
-	}
-	a.mu.Lock()
-	a.replies = append(a.replies, text)
-	a.mu.Unlock()
-	if a.notifyCh != nil {
-		select {
-		case a.notifyCh <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (a *llbotCaptureAdapter) Serve() int                          { return 0 }
-func (a *llbotCaptureAdapter) DoRelogin() bool                     { return false }
-func (a *llbotCaptureAdapter) SetEnable(_ bool)                    {}
-func (a *llbotCaptureAdapter) QuitGroup(_ *MsgContext, _ string)   {}
-func (a *llbotCaptureAdapter) SetGroupCardName(_ *MsgContext, _ string) {}
-func (a *llbotCaptureAdapter) MemberBan(_ string, _ string, _ int64) {}
-func (a *llbotCaptureAdapter) MemberKick(_ string, _ string)       {}
-func (a *llbotCaptureAdapter) GetGroupInfoAsync(_ string)          {}
-func (a *llbotCaptureAdapter) EditMessage(_ *MsgContext, _, _ string) {}
-func (a *llbotCaptureAdapter) RecallMessage(_ *MsgContext, _ string)  {}
-func (a *llbotCaptureAdapter) SendFileToPerson(_ *MsgContext, _, _, _ string) {}
-func (a *llbotCaptureAdapter) SendFileToGroup(_ *MsgContext, _, _, _ string)  {}
-
-func (a *llbotCaptureAdapter) SendToPerson(_ *MsgContext, _, text, _ string) {
-	a.appendReply(text)
-}
-
-func (a *llbotCaptureAdapter) SendToGroup(_ *MsgContext, _, text, _ string) {
-	a.appendReply(text)
-}
-
-func (a *llbotCaptureAdapter) SendSegmentToGroup(_ *MsgContext, _ string, msg []message.IMessageElement, _ string) {
-	var b string
-	for _, el := range msg {
-		if t, ok := el.(*message.TextElement); ok {
-			b += t.Content
-		} else {
-			b += fmt.Sprintf("[%v]", el.Type())
-		}
-	}
-	a.appendReply(b)
-}
-
-func (a *llbotCaptureAdapter) SendSegmentToPerson(ctx *MsgContext, userID string, msg []message.IMessageElement, flag string) {
-	a.SendSegmentToGroup(ctx, userID, msg, flag)
 }

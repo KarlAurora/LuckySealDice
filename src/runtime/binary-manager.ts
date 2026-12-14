@@ -3,6 +3,24 @@ import path from 'node:path'
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { Config } from '../config.js'
 
+const GOOS_MAP: Record<string, string> = {
+  win32: 'windows',
+  linux: 'linux',
+  darwin: 'darwin',
+  android: 'android',
+}
+
+const GOARCH_MAP: Record<string, string> = {
+  x64: 'amd64',
+  arm64: 'arm64',
+  ia32: '386',
+}
+
+const DEFAULT_RELEASE_TAG = 'latest'
+const GITHUB_RELEASES_BASE_URL = 'https://github.com'
+const EXECUTABLE_FILE_MODE = 0o755
+const SAFE_TAG_REPLACE_RE = /[^a-zA-Z0-9._-]/g
+
 export interface PlatformTarget {
   goos: string
   goarch: string
@@ -10,24 +28,15 @@ export interface PlatformTarget {
   assetName: string
 }
 
+/**
+ * Map a Node.js `(platform, arch)` tuple to its corresponding Go release binary target.
+ */
 export function detectPlatformTarget(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): PlatformTarget {
-  const goosMap: Record<string, string> = {
-    win32: 'windows',
-    linux: 'linux',
-    darwin: 'darwin',
-    android: 'android',
-  }
-  const goarchMap: Record<string, string> = {
-    x64: 'amd64',
-    arm64: 'arm64',
-    ia32: '386',
-  }
-
-  const goos = goosMap[platform]
-  const goarch = goarchMap[arch]
+  const goos = GOOS_MAP[platform]
+  const goarch = GOARCH_MAP[arch]
   if (!goos || !goarch) {
     throw new Error(`Unsupported platform/arch for sealdice-core: ${platform}/${arch}`)
   }
@@ -37,12 +46,15 @@ export function detectPlatformTarget(
   return { goos, goarch, ext, assetName }
 }
 
+/**
+ * Construct a GitHub Release asset download URL with optional mirror prefix.
+ */
 export function buildDownloadUrl(repo: string, tag: string, assetName: string, mirror = ''): string {
   const cleanRepo = repo.trim().replace(/^\/+|\/+$/g, '')
   const rawUrl =
-    !tag || tag === 'latest'
-      ? `https://github.com/${cleanRepo}/releases/latest/download/${assetName}`
-      : `https://github.com/${cleanRepo}/releases/download/${encodeURIComponent(tag)}/${assetName}`
+    !tag || tag === DEFAULT_RELEASE_TAG
+      ? `${GITHUB_RELEASES_BASE_URL}/${cleanRepo}/releases/latest/download/${assetName}`
+      : `${GITHUB_RELEASES_BASE_URL}/${cleanRepo}/releases/download/${encodeURIComponent(tag)}/${assetName}`
 
   const cleanMirror = mirror.trim()
   if (!cleanMirror) return rawUrl
@@ -64,15 +76,25 @@ export interface BinaryResolveResult {
   assetName: string
 }
 
+/**
+ * Resolves the sealdice-core sidecar executable from a manual path, local host cache,
+ * or GitHub Release download.
+ */
 export class BinaryManager {
+  private readonly getConfig: () => Config
+
   constructor(
     private readonly ctx: Context,
-    private readonly config: Config,
-  ) {}
+    configOrGetter: Config | (() => Config),
+  ) {
+    this.getConfig = typeof configOrGetter === 'function' ? configOrGetter : () => configOrGetter
+  }
 
+  /** Locate or download the sidecar executable according to current plugin configuration. */
   async resolve(): Promise<BinaryResolveResult> {
+    const config = this.getConfig()
     const target = detectPlatformTarget()
-    const explicitPath = this.config.binaryPath.trim()
+    const explicitPath = config.binaryPath.trim()
 
     if (explicitPath) {
       if (!(await fileExists(explicitPath))) {
@@ -85,12 +107,12 @@ export class BinaryManager {
       }
     }
 
-    if (this.config.binaryMode === 'manual') {
+    if (config.binaryMode === 'manual') {
       throw new Error('binaryMode is set to "manual" but binaryPath is empty')
     }
 
     const hostDir = await this.ctx.storage.dir('host')
-    const safeTag = (this.config.releaseTag.trim() || 'latest').replace(/[^a-zA-Z0-9._-]/g, '_')
+    const safeTag = (config.releaseTag.trim() || DEFAULT_RELEASE_TAG).replace(SAFE_TAG_REPLACE_RE, '_')
     const binDir = path.join(hostDir, 'bin', safeTag)
     const cachedPath = path.join(binDir, target.assetName)
 
@@ -102,33 +124,33 @@ export class BinaryManager {
       }
     }
 
-    const url = buildDownloadUrl(
-      this.config.releaseRepo,
-      this.config.releaseTag,
+    const downloadUrl = buildDownloadUrl(
+      config.releaseRepo,
+      config.releaseTag,
       target.assetName,
-      this.config.githubMirror,
+      config.githubMirror,
     )
 
     const log = this.ctx.logger('sealdice:binary')
-    log.info(`Downloading sealdice-core (${target.assetName}) from ${url}`)
+    log.info(`Downloading sealdice-core (${target.assetName}) from ${downloadUrl}`)
 
     await mkdir(binDir, { recursive: true })
-    const res = await this.ctx.http.fetch(url, { method: 'GET' })
-    if (!res.ok) {
+    const response = await this.ctx.http.fetch(downloadUrl, { method: 'GET' })
+    if (!response.ok) {
       throw new Error(
-        `Failed to download sealdice-core binary (${res.status} ${res.statusText}) from ${url}`,
+        `Failed to download sealdice-core binary (${response.status} ${response.statusText}) from ${downloadUrl}`,
       )
     }
 
-    const arrayBuf = await res.arrayBuffer()
+    const arrayBuf = await response.arrayBuffer()
     if (arrayBuf.byteLength === 0) {
-      throw new Error(`Downloaded sealdice-core binary is empty: ${url}`)
+      throw new Error(`Downloaded sealdice-core binary is empty: ${downloadUrl}`)
     }
 
     const tmpPath = `${cachedPath}.tmp-${Date.now()}`
     await writeFile(tmpPath, Buffer.from(arrayBuf))
     if (process.platform !== 'win32') {
-      await chmod(tmpPath, 0o755)
+      await chmod(tmpPath, EXECUTABLE_FILE_MODE)
     }
     await rename(tmpPath, cachedPath)
     log.info(`Cached sealdice-core binary at ${cachedPath}`)

@@ -8,7 +8,31 @@ import (
 	"sealdice-core/message"
 )
 
-// LLBotWireElement matches docs/ipc-protocol.md WireElement union.
+const (
+	sealPlatformQQ       = "QQ"
+	sealPlatformTG       = "TG"
+	sealPlatformDiscord  = "DISCORD"
+	sealPlatformKook     = "KOOK"
+	sealPlatformDingTalk = "DINGTALK"
+	sealPlatformSlack    = "SLACK"
+	sealPlatformDodo     = "DODO"
+
+	wireTypeText  = "text"
+	wireTypeAt    = "at"
+	wireTypeQuote = "quote"
+	wireTypeImage = "image"
+	wireTypeAudio = "audio"
+	wireTypeFile  = "file"
+	wireTypeFace  = "face"
+	wireTypePoke  = "poke"
+	wireTypeTTS   = "tts"
+
+	// Cap inline image base64 reads so an unexpectedly large stream cannot exhaust sidecar memory.
+	maxInlineImageBytes = 16 * 1024 * 1024
+)
+
+// LLBotWireElement represents a platform-neutral message segment exchanged over the
+// LuckyLilliaBot JSON-RPC 2.0 IPC bridge.
 type LLBotWireElement struct {
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
@@ -25,49 +49,43 @@ type LLBotWireElement struct {
 }
 
 func llbotPlatformToSeal(platform string) string {
-	switch strings.ToLower(strings.TrimSpace(platform)) {
-	case "ntqq", "qq", "onebot", "milky":
-		return "QQ"
+	normalized := strings.ToLower(strings.TrimSpace(platform))
+	switch normalized {
+	case "", "ntqq", "qq", "onebot", "milky":
+		return sealPlatformQQ
 	case "telegram", "tg":
-		return "TG"
+		return sealPlatformTG
 	case "discord":
-		return "DISCORD"
+		return sealPlatformDiscord
 	case "kook":
-		return "KOOK"
+		return sealPlatformKook
 	case "dingtalk":
-		return "DINGTALK"
+		return sealPlatformDingTalk
 	case "slack":
-		return "SLACK"
+		return sealPlatformSlack
 	case "dodo":
-		return "DODO"
+		return sealPlatformDodo
 	default:
-		if platform == "" {
-			return "QQ"
-		}
-		return strings.ToUpper(platform)
+		return strings.ToUpper(normalized)
 	}
+}
+
+func llbotFormatPrefixedID(prefix, rawID string) string {
+	if rawID == "" {
+		return ""
+	}
+	if strings.HasPrefix(rawID, prefix) {
+		return rawID
+	}
+	return prefix + rawID
 }
 
 func llbotFormatUserID(sealPlatform, rawUserID string) string {
-	if rawUserID == "" {
-		return ""
-	}
-	prefix := sealPlatform + ":"
-	if strings.HasPrefix(rawUserID, prefix) {
-		return rawUserID
-	}
-	return prefix + rawUserID
+	return llbotFormatPrefixedID(sealPlatform+":", rawUserID)
 }
 
 func llbotFormatGroupID(sealPlatform, rawGroupID string) string {
-	if rawGroupID == "" {
-		return ""
-	}
-	prefix := sealPlatform + "-Group:"
-	if strings.HasPrefix(rawGroupID, prefix) {
-		return rawGroupID
-	}
-	return prefix + rawGroupID
+	return llbotFormatPrefixedID(sealPlatform+"-Group:", rawGroupID)
 }
 
 func llbotExtractRawID(id string) string {
@@ -77,128 +95,128 @@ func llbotExtractRawID(id string) string {
 	return id
 }
 
-func llbotWireToSealElements(items []LLBotWireElement) []message.IMessageElement {
-	if len(items) == 0 {
+func llbotWireToSealElements(wireElements []LLBotWireElement) []message.IMessageElement {
+	if len(wireElements) == 0 {
 		return nil
 	}
-	out := make([]message.IMessageElement, 0, len(items))
-	for _, el := range items {
-		switch el.Type {
-		case "text":
-			if el.Text != "" {
-				out = append(out, &message.TextElement{Content: el.Text})
+	sealElements := make([]message.IMessageElement, 0, len(wireElements))
+	for _, wireElement := range wireElements {
+		switch wireElement.Type {
+		case wireTypeText:
+			if wireElement.Text != "" {
+				sealElements = append(sealElements, &message.TextElement{Content: wireElement.Text})
 			}
-		case "at":
-			target := el.ID
-			if el.All {
+		case wireTypeAt:
+			target := wireElement.ID
+			if wireElement.All {
 				target = "all"
 			}
-			out = append(out, &message.AtElement{Target: target})
-		case "quote":
-			out = append(out, &message.ReplyElement{
-				ReplySeq: el.ID,
-				Sender:   el.SenderID,
+			sealElements = append(sealElements, &message.AtElement{Target: target})
+		case wireTypeQuote:
+			sealElements = append(sealElements, &message.ReplyElement{
+				ReplySeq: wireElement.ID,
+				Sender:   wireElement.SenderID,
 			})
-		case "image":
-			out = append(out, &message.ImageElement{
-				URL: el.URL,
+		case wireTypeImage:
+			sealElements = append(sealElements, &message.ImageElement{
+				URL: wireElement.URL,
 				File: &message.FileElement{
-					URL:  el.URL,
-					File: el.File,
+					URL:  wireElement.URL,
+					File: wireElement.File,
 				},
 			})
-		case "audio":
-			out = append(out, &message.RecordElement{
+		case wireTypeAudio:
+			sealElements = append(sealElements, &message.RecordElement{
 				File: &message.FileElement{
-					URL:  el.URL,
-					File: el.File,
+					URL:  wireElement.URL,
+					File: wireElement.File,
 				},
 			})
-		case "file":
-			out = append(out, &message.FileElement{
-				URL:  el.URL,
-				File: el.File,
+		case wireTypeFile:
+			sealElements = append(sealElements, &message.FileElement{
+				URL:  wireElement.URL,
+				File: wireElement.File,
 			})
-		case "face":
-			out = append(out, &message.FaceElement{FaceID: el.ID})
-		case "poke":
-			out = append(out, &message.PokeElement{Target: el.Target})
-		case "tts":
-			out = append(out, &message.TTSElement{Content: el.Text})
+		case wireTypeFace:
+			sealElements = append(sealElements, &message.FaceElement{FaceID: wireElement.ID})
+		case wireTypePoke:
+			sealElements = append(sealElements, &message.PokeElement{Target: wireElement.Target})
+		case wireTypeTTS:
+			sealElements = append(sealElements, &message.TTSElement{Content: wireElement.Text})
 		}
 	}
-	return out
+	return sealElements
 }
 
-func sealElementsToLLBotWire(elements []message.IMessageElement) []LLBotWireElement {
-	if len(elements) == 0 {
+func sealElementsToLLBotWire(sealElements []message.IMessageElement) []LLBotWireElement {
+	if len(sealElements) == 0 {
 		return nil
 	}
-	out := make([]LLBotWireElement, 0, len(elements))
-	for _, raw := range elements {
-		switch el := raw.(type) {
+	wireElements := make([]LLBotWireElement, 0, len(sealElements))
+	for _, rawElement := range sealElements {
+		switch element := rawElement.(type) {
 		case *message.TextElement:
-			if el.Content != "" {
-				out = append(out, LLBotWireElement{Type: "text", Text: el.Content})
+			if element.Content != "" {
+				wireElements = append(wireElements, LLBotWireElement{Type: wireTypeText, Text: element.Content})
 			}
 		case *message.AtElement:
-			isAll := strings.EqualFold(el.Target, "all")
-			out = append(out, LLBotWireElement{
-				Type: "at",
-				ID:   el.Target,
+			isAll := strings.EqualFold(element.Target, "all")
+			wireElements = append(wireElements, LLBotWireElement{
+				Type: wireTypeAt,
+				ID:   element.Target,
 				All:  isAll,
 			})
 		case *message.ReplyElement:
-			if el.ReplySeq != "" {
-				out = append(out, LLBotWireElement{
-					Type:     "quote",
-					ID:       el.ReplySeq,
-					SenderID: el.Sender,
+			if element.ReplySeq != "" {
+				wireElements = append(wireElements, LLBotWireElement{
+					Type:     wireTypeQuote,
+					ID:       element.ReplySeq,
+					SenderID: element.Sender,
 				})
 			}
 		case *message.ImageElement:
-			wire := LLBotWireElement{Type: "image", URL: el.URL}
-			if el.File != nil {
-				if wire.URL == "" {
-					wire.URL = el.File.URL
+			wireElement := LLBotWireElement{Type: wireTypeImage, URL: element.URL}
+			if element.File != nil {
+				if wireElement.URL == "" {
+					wireElement.URL = element.File.URL
 				}
-				wire.File = el.File.File
-				wire.Mime = el.File.ContentType
-				if wire.URL == "" && el.File.Stream != nil {
-					if data, err := io.ReadAll(el.File.Stream); err == nil && len(data) > 0 {
-						wire.Base64 = base64.StdEncoding.EncodeToString(data)
+				wireElement.File = element.File.File
+				wireElement.Mime = element.File.ContentType
+				if wireElement.URL == "" && element.File.Stream != nil {
+					limitedReader := io.LimitReader(element.File.Stream, maxInlineImageBytes)
+					if imageBytes, err := io.ReadAll(limitedReader); err == nil && len(imageBytes) > 0 {
+						wireElement.Base64 = base64.StdEncoding.EncodeToString(imageBytes)
 					}
 				}
 			}
-			out = append(out, wire)
+			wireElements = append(wireElements, wireElement)
 		case *message.RecordElement:
-			wire := LLBotWireElement{Type: "audio"}
-			if el.File != nil {
-				wire.URL = el.File.URL
-				wire.File = el.File.File
+			wireElement := LLBotWireElement{Type: wireTypeAudio}
+			if element.File != nil {
+				wireElement.URL = element.File.URL
+				wireElement.File = element.File.File
 			}
-			out = append(out, wire)
+			wireElements = append(wireElements, wireElement)
 		case *message.FileElement:
-			wire := LLBotWireElement{
-				Type: "file",
-				URL:  el.URL,
-				File: el.File,
-				Mime: el.ContentType,
-			}
-			out = append(out, wire)
+			wireElements = append(wireElements, LLBotWireElement{
+				Type: wireTypeFile,
+				URL:  element.URL,
+				File: element.File,
+				Mime: element.ContentType,
+			})
 		case *message.FaceElement:
-			if el.FaceID != "" {
-				out = append(out, LLBotWireElement{Type: "face", ID: el.FaceID})
+			if element.FaceID != "" {
+				wireElements = append(wireElements, LLBotWireElement{Type: wireTypeFace, ID: element.FaceID})
 			}
 		case *message.PokeElement:
-			if el.Target != "" {
-				out = append(out, LLBotWireElement{Type: "poke", Target: el.Target})
+			if element.Target != "" {
+				wireElements = append(wireElements, LLBotWireElement{Type: wireTypePoke, Target: element.Target})
 			}
 		case *message.TTSElement:
-			if el.Content != "" {
-				out = append(out, LLBotWireElement{Type: "tts", Text: el.Content})
+			if element.Content != "" {
+				wireElements = append(wireElements, LLBotWireElement{Type: wireTypeTTS, Text: element.Content})
 			}
 		}
 	}
-	return out
+	return wireElements
 }

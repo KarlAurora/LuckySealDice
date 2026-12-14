@@ -2,8 +2,19 @@ import { pathToFileURL } from 'node:url'
 import { h } from '@luckylillia-dev/plugin-sdk'
 import type { WireElement } from '../types.js'
 
-const CQ_REGEX = /\[CQ:([a-zA-Z0-9_-]+)((?:,[^,\]]+=[^\]]*)*)\]/g
+// Match CQ codes linearly without overlapping comma/bracket quantifiers to prevent ReDoS.
+const CQ_CODE_REGEX = /\[CQ:([a-zA-Z0-9_-]+)((?:,[^,\]]+=[^,\]]*)*)\]/g
+const MEDIA_URI_PROTOCOL_RE = /^(?:https?|file):\/\//i
+const DATA_URI_PREFIX = 'data:'
+const BASE64_URI_PREFIX = 'base64://'
+const DEFAULT_IMAGE_MIME = 'image/png'
+const DEFAULT_AUDIO_MIME = 'audio/mpeg'
+const DEFAULT_FILE_MIME = 'application/octet-stream'
 
+/**
+ * Unescape CQ entities. `&amp;` MUST be decoded last so `&amp;#44;` becomes `&#44;`
+ * rather than being double-decoded into `,`.
+ */
 function unescapeCQ(value: string): string {
   return value
     .replaceAll('&#44;', ',')
@@ -12,6 +23,10 @@ function unescapeCQ(value: string): string {
     .replaceAll('&amp;', '&')
 }
 
+/**
+ * Escape CQ entities. `&` MUST be encoded first so subsequent `&#...;` entities
+ * are not re-escaped.
+ */
 function escapeCQ(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -20,96 +35,87 @@ function escapeCQ(value: string): string {
     .replaceAll(',', '&#44;')
 }
 
+function convertSatoriNode(node: h, result: WireElement[]): void {
+  const attrs = node.attrs ?? {}
+  switch (node.type) {
+    case 'text': {
+      const text = String(attrs.content ?? '')
+      if (text) result.push({ type: 'text', text })
+      return
+    }
+    case 'br':
+      result.push({ type: 'text', text: '\n' })
+      return
+    case 'p':
+      if (node.children?.length) {
+        for (const child of node.children) convertSatoriNode(child, result)
+      }
+      result.push({ type: 'text', text: '\n' })
+      return
+    case 'at': {
+      const isAll = attrs.type === 'all' || attrs.id === 'all'
+      result.push({
+        type: 'at',
+        id: isAll ? 'all' : String(attrs.id ?? ''),
+        ...(attrs.name ? { name: String(attrs.name) } : {}),
+        ...(isAll ? { all: true } : {}),
+      })
+      return
+    }
+    case 'quote':
+      result.push({
+        type: 'quote',
+        id: String(attrs.id ?? ''),
+        ...(attrs.userId ? { senderId: String(attrs.userId) } : {}),
+      })
+      return
+    case 'img':
+    case 'image': {
+      const src = String(attrs.src ?? attrs.url ?? '')
+      if (src) result.push({ type: 'image', url: src })
+      return
+    }
+    case 'audio':
+    case 'record': {
+      const src = String(attrs.src ?? attrs.url ?? '')
+      if (src) result.push({ type: 'audio', url: src })
+      return
+    }
+    case 'file': {
+      const src = String(attrs.src ?? attrs.url ?? '')
+      if (src) {
+        result.push({
+          type: 'file',
+          url: src,
+          ...(attrs.title ? { filename: String(attrs.title) } : {}),
+        })
+      }
+      return
+    }
+    case 'face':
+      result.push({
+        type: 'face',
+        id: String(attrs.id ?? ''),
+        ...(attrs.name ? { name: String(attrs.name) } : {}),
+      })
+      return
+    default:
+      if (node.children?.length) {
+        for (const child of node.children) convertSatoriNode(child, result)
+      }
+  }
+}
+
 /**
  * Convert LuckyLilliaBot Satori elements into neutral WireElements for SealDice IPC.
  */
 export function satoriToWireElements(elements: h[] | undefined): WireElement[] {
   if (!elements || elements.length === 0) return []
-  const result: WireElement[] = []
-
-  const visit = (nodes: h[]) => {
-    for (const node of nodes) {
-      const attrs = node.attrs ?? {}
-      switch (node.type) {
-        case 'text': {
-          const text = String(attrs.content ?? '')
-          if (text) result.push({ type: 'text', text })
-          break
-        }
-        case 'br': {
-          result.push({ type: 'text', text: '\n' })
-          break
-        }
-        case 'p': {
-          if (node.children?.length) visit(node.children)
-          result.push({ type: 'text', text: '\n' })
-          break
-        }
-        case 'at': {
-          const all = attrs.type === 'all' || attrs.id === 'all'
-          result.push({
-            type: 'at',
-            id: all ? 'all' : String(attrs.id ?? ''),
-            ...(attrs.name ? { name: String(attrs.name) } : {}),
-            ...(all ? { all: true } : {}),
-          })
-          break
-        }
-        case 'quote': {
-          result.push({
-            type: 'quote',
-            id: String(attrs.id ?? ''),
-            ...(attrs.userId ? { senderId: String(attrs.userId) } : {}),
-          })
-          break
-        }
-        case 'img':
-        case 'image': {
-          const src = String(attrs.src ?? attrs.url ?? '')
-          if (src) {
-            result.push({ type: 'image', url: src })
-          }
-          break
-        }
-        case 'audio':
-        case 'record': {
-          const src = String(attrs.src ?? attrs.url ?? '')
-          if (src) {
-            result.push({ type: 'audio', url: src })
-          }
-          break
-        }
-        case 'file': {
-          const src = String(attrs.src ?? attrs.url ?? '')
-          if (src) {
-            result.push({
-              type: 'file',
-              url: src,
-              ...(attrs.title ? { filename: String(attrs.title) } : {}),
-            })
-          }
-          break
-        }
-        case 'face': {
-          result.push({
-            type: 'face',
-            id: String(attrs.id ?? ''),
-            ...(attrs.name ? { name: String(attrs.name) } : {}),
-          })
-          break
-        }
-        default: {
-          if (node.children?.length) {
-            visit(node.children)
-          }
-          break
-        }
-      }
-    }
+  const wireElements: WireElement[] = []
+  for (const node of elements) {
+    convertSatoriNode(node, wireElements)
   }
-
-  visit(elements)
-  return result
+  return wireElements
 }
 
 /**
@@ -117,116 +123,109 @@ export function satoriToWireElements(elements: h[] | undefined): WireElement[] {
  */
 export function wireElementsToSealText(elements: WireElement[]): string {
   const parts: string[] = []
-  for (const el of elements) {
-    switch (el.type) {
+  for (const element of elements) {
+    switch (element.type) {
       case 'text':
-        parts.push(el.text)
+        parts.push(element.text)
         break
       case 'at':
-        parts.push(`[CQ:at,qq=${escapeCQ(el.all ? 'all' : el.id)}]`)
+        parts.push(`[CQ:at,qq=${escapeCQ(element.all ? 'all' : element.id)}]`)
         break
       case 'quote':
-        if (el.id) parts.push(`[CQ:reply,id=${escapeCQ(el.id)}]`)
+        if (element.id) parts.push(`[CQ:reply,id=${escapeCQ(element.id)}]`)
         break
       case 'face':
-        if (el.id) parts.push(`[CQ:face,id=${escapeCQ(el.id)}]`)
+        if (element.id) parts.push(`[CQ:face,id=${escapeCQ(element.id)}]`)
         break
       case 'image':
-        if (el.url) parts.push(`[CQ:image,url=${escapeCQ(el.url)}]`)
-        else if (el.file) parts.push(`[CQ:image,file=${escapeCQ(el.file)}]`)
+        if (element.url) parts.push(`[CQ:image,url=${escapeCQ(element.url)}]`)
+        else if (element.file) parts.push(`[CQ:image,file=${escapeCQ(element.file)}]`)
         break
-      case 'audio':
-        if (el.url || el.file) parts.push(`[CQ:record,file=${escapeCQ(el.url ?? el.file ?? '')}]`)
+      case 'audio': {
+        const src = element.url || element.file
+        if (src) parts.push(`[CQ:record,file=${escapeCQ(src)}]`)
         break
+      }
       case 'poke':
-        if (el.target) parts.push(`[CQ:poke,qq=${escapeCQ(el.target)}]`)
+        if (element.target) parts.push(`[CQ:poke,qq=${escapeCQ(element.target)}]`)
         break
       case 'tts':
-        if (el.text) parts.push(el.text)
+        if (element.text) parts.push(element.text)
         break
-      case 'file':
-        if (el.url || el.file) parts.push(`[CQ:file,file=${escapeCQ(el.url ?? el.file ?? '')}]`)
+      case 'file': {
+        const src = element.url || element.file
+        if (src) parts.push(`[CQ:file,file=${escapeCQ(src)}]`)
         break
+      }
     }
   }
   return parts.join('')
 }
 
+function parseCqParams(rawParams: string): Record<string, string> {
+  const params: Record<string, string> = {}
+  if (!rawParams.startsWith(',')) return params
+  for (const pair of rawParams.slice(1).split(',')) {
+    const eqIdx = pair.indexOf('=')
+    if (eqIdx > 0) {
+      params[pair.slice(0, eqIdx)] = unescapeCQ(pair.slice(eqIdx + 1))
+    }
+  }
+  return params
+}
+
+function cqTagToWireElement(cqType: string, params: Record<string, string>, rawTag: string): WireElement | null {
+  switch (cqType) {
+    case 'at': {
+      const targetId = params.qq ?? params.id ?? ''
+      if (targetId === 'all') return { type: 'at', id: 'all', all: true }
+      if (!targetId) return null
+      return { type: 'at', id: targetId, ...(params.name ? { name: params.name } : {}) }
+    }
+    case 'reply':
+      return params.id ? { type: 'quote', id: params.id } : null
+    case 'image': {
+      const { url, file } = params
+      if (!url && !file) return null
+      return { type: 'image', ...(url ? { url } : {}), ...(file ? { file } : {}) }
+    }
+    case 'record': {
+      const { url, file } = params
+      if (!url && !file) return null
+      return { type: 'audio', ...(url ? { url } : {}), ...(file ? { file } : {}) }
+    }
+    case 'face':
+      return params.id ? { type: 'face', id: params.id } : null
+    case 'poke': {
+      const target = params.qq ?? params.id ?? ''
+      return target ? { type: 'poke', target } : null
+    }
+    case 'tts':
+      return params.text ? { type: 'tts', text: params.text } : null
+    default:
+      return { type: 'text', text: rawTag }
+  }
+}
+
 /**
- * Parse a SealDice outbound string that may contain inline [CQ:...] codes into WireElements.
+ * Parse a SealDice outbound string that may contain inline `[CQ:...]` codes into WireElements.
  */
 export function parseSealTextToWireElements(text: string): WireElement[] {
   if (!text) return []
   const elements: WireElement[] = []
   let lastIndex = 0
 
-  for (const match of text.matchAll(CQ_REGEX)) {
-    const idx = match.index ?? 0
-    if (idx > lastIndex) {
-      elements.push({ type: 'text', text: unescapeCQ(text.slice(lastIndex, idx)) })
+  for (const match of text.matchAll(CQ_CODE_REGEX)) {
+    const matchIndex = match.index
+    if (matchIndex > lastIndex) {
+      elements.push({ type: 'text', text: unescapeCQ(text.slice(lastIndex, matchIndex)) })
     }
-    const cqType = match[1]
-    const rawParams = match[2] ?? ''
-    const params: Record<string, string> = {}
-    if (rawParams.startsWith(',')) {
-      for (const pair of rawParams.slice(1).split(',')) {
-        const eq = pair.indexOf('=')
-        if (eq > 0) {
-          params[pair.slice(0, eq)] = unescapeCQ(pair.slice(eq + 1))
-        }
-      }
+    const params = parseCqParams(match[2])
+    const wireElement = cqTagToWireElement(match[1], params, match[0])
+    if (wireElement) {
+      elements.push(wireElement)
     }
-
-    switch (cqType) {
-      case 'at': {
-        const id = params.qq ?? params.id ?? ''
-        if (id === 'all') {
-          elements.push({ type: 'at', id: 'all', all: true })
-        } else if (id) {
-          elements.push({ type: 'at', id, ...(params.name ? { name: params.name } : {}) })
-        }
-        break
-      }
-      case 'reply': {
-        if (params.id) elements.push({ type: 'quote', id: params.id })
-        break
-      }
-      case 'image': {
-        const url = params.url
-        const file = params.file
-        if (url || file) {
-          elements.push({ type: 'image', ...(url ? { url } : {}), ...(file ? { file } : {}) })
-        }
-        break
-      }
-      case 'record': {
-        const url = params.url
-        const file = params.file
-        if (url || file) {
-          elements.push({ type: 'audio', ...(url ? { url } : {}), ...(file ? { file } : {}) })
-        }
-        break
-      }
-      case 'face': {
-        if (params.id) elements.push({ type: 'face', id: params.id })
-        break
-      }
-      case 'poke': {
-        const target = params.qq ?? params.id ?? ''
-        if (target) elements.push({ type: 'poke', target })
-        break
-      }
-      case 'tts': {
-        if (params.text) elements.push({ type: 'tts', text: params.text })
-        break
-      }
-      default: {
-        elements.push({ type: 'text', text: match[0] })
-        break
-      }
-    }
-
-    lastIndex = idx + match[0].length
+    lastIndex = matchIndex + match[0].length
   }
 
   if (lastIndex < text.length) {
@@ -236,32 +235,36 @@ export function parseSealTextToWireElements(text: string): WireElement[] {
   return elements
 }
 
-function normalizeMediaSrc(el: { url?: string; file?: string; base64?: string; mime?: string }): string | null {
-  if (el.base64) {
-    const mime = el.mime || 'application/octet-stream'
-    return el.base64.startsWith('data:') ? el.base64 : `data:${mime};base64,${el.base64}`
+function normalizeMediaSrc(
+  media: { url?: string; file?: string; base64?: string; mime?: string },
+  defaultMime: string,
+): string | null {
+  if (media.base64) {
+    const mime = media.mime || defaultMime
+    return media.base64.startsWith(DATA_URI_PREFIX)
+      ? media.base64
+      : `${DATA_URI_PREFIX}${mime};base64,${media.base64}`
   }
-  if (el.url) return el.url
-  if (el.file) {
-    if (/^(https?|file|data):\/\//i.test(el.file) || el.file.startsWith('data:')) {
-      return el.file
-    }
-    if (el.file.startsWith('base64://')) {
-      const mime = el.mime || 'image/png'
-      return `data:${mime};base64,${el.file.slice('base64://'.length)}`
-    }
-    try {
-      return pathToFileURL(el.file).href
-    } catch {
-      return el.file
-    }
+  if (media.url) return media.url
+  if (!media.file) return null
+
+  if (MEDIA_URI_PROTOCOL_RE.test(media.file) || media.file.startsWith(DATA_URI_PREFIX)) {
+    return media.file
   }
-  return null
+  if (media.file.startsWith(BASE64_URI_PREFIX)) {
+    const mime = media.mime || defaultMime
+    return `${DATA_URI_PREFIX}${mime};base64,${media.file.slice(BASE64_URI_PREFIX.length)}`
+  }
+  try {
+    return pathToFileURL(media.file).href
+  } catch {
+    return media.file
+  }
 }
 
 /**
  * Convert WireElements (from SealDice) into LuckyLilliaBot Satori elements (`h[]`),
- * also extracting an explicit quoteId if a `quote` element is present.
+ * also extracting an explicit `quoteId` if a `quote` element is present.
  */
 export function wireElementsToSatori(elements: WireElement[]): {
   nodes: h[]
@@ -270,49 +273,49 @@ export function wireElementsToSatori(elements: WireElement[]): {
   const nodes: h[] = []
   let quoteId: string | undefined
 
-  for (const el of elements) {
-    switch (el.type) {
+  for (const element of elements) {
+    switch (element.type) {
       case 'text':
-        if (el.text) nodes.push(h.text(el.text))
+        if (element.text) nodes.push(h.text(element.text))
         break
       case 'at':
-        if (el.all || el.id === 'all') {
+        if (element.all || element.id === 'all') {
           nodes.push(h('at', { type: 'all' }))
-        } else if (el.id) {
-          nodes.push(h('at', { id: el.id, ...(el.name ? { name: el.name } : {}) }))
+        } else if (element.id) {
+          nodes.push(h('at', { id: element.id, ...(element.name ? { name: element.name } : {}) }))
         }
         break
       case 'quote':
-        if (el.id) {
-          quoteId ??= el.id
+        if (element.id) {
+          quoteId ??= element.id
         }
         break
       case 'image': {
-        const src = normalizeMediaSrc({ ...el, mime: el.mime ?? 'image/png' })
+        const src = normalizeMediaSrc(element, DEFAULT_IMAGE_MIME)
         if (src) nodes.push(h.image(src))
         break
       }
       case 'audio': {
-        const src = normalizeMediaSrc({ ...el, mime: 'audio/mpeg' })
+        const src = normalizeMediaSrc(element, DEFAULT_AUDIO_MIME)
         if (src) nodes.push(h.audio(src))
         break
       }
       case 'file': {
-        const src = normalizeMediaSrc(el)
+        const src = normalizeMediaSrc(element, DEFAULT_FILE_MIME)
         if (src) {
-          nodes.push(h.file(src, el.filename ? { title: el.filename } : undefined))
+          nodes.push(h.file(src, element.filename ? { title: element.filename } : undefined))
         }
         break
       }
       case 'face':
-        nodes.push(h('face', { id: el.id, ...(el.name ? { name: el.name } : {}) }))
+        nodes.push(h('face', { id: element.id, ...(element.name ? { name: element.name } : {}) }))
         break
       case 'tts':
-        if (el.text) nodes.push(h.text(el.text))
+        if (element.text) nodes.push(h.text(element.text))
         break
       case 'poke':
-        if (el.target) {
-          nodes.push(h('at', { id: el.target }), h.text(' 戳了戳你'))
+        if (element.target) {
+          nodes.push(h('at', { id: element.target }), h.text(' 戳了戳你'))
         }
         break
     }

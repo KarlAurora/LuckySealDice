@@ -1,9 +1,14 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { h, internalOf, type Bot, type Context, type SendOptions } from '@luckylillia-dev/plugin-sdk'
+import type { ChatContextStore } from '../ai/context-store.js'
+import type { RollNarrationEngine } from '../ai/narrator.js'
+import { applyNarratedTextToWireElements, detectRollReply } from '../ai/roll-detector.js'
+import type { AiNarrationStateStore } from '../ai/state-store.js'
+import type { Config } from '../config.js'
 import { parseSealTextToWireElements, wireElementsToSatori } from '../protocol/elements.js'
 import type { ReferrerStore } from '../protocol/referrer-store.js'
-import { RpcError, type LoopbackRpcServer } from '../protocol/rpc-server.js'
+import { RPC_ERROR_CODE, RpcError, type LoopbackRpcServer } from '../protocol/rpc-server.js'
 import type {
   EditMessageActionParams,
   GroupActionParams,
@@ -11,218 +16,342 @@ import type {
   MemberBanActionParams,
   MemberKickActionParams,
   RecallMessageActionParams,
+  RollNarrationContext,
   SendFileActionParams,
   SendForwardActionParams,
   SendMessageActionParams,
   SetGroupCardActionParams,
+  WireElement,
 } from '../types.js'
+import { formatErrorMessage } from '../utils/error.js'
+
+const MS_PER_SECOND = 1_000
+// Allow standard http(s)://, file://, and RFC 2397 data:<mime>;base64,... URIs directly.
+const FILE_URI_RE = /^(?:https?|file):\/\/|^data:/i
+
+const RPC_ACTION = {
+  SEND_MESSAGE: 'action.sendMessage',
+  SEND_FORWARD: 'action.sendForward',
+  SEND_FILE: 'action.sendFile',
+  SET_GROUP_CARD: 'action.setGroupCard',
+  QUIT_GROUP: 'action.quitGroup',
+  MEMBER_BAN: 'action.memberBan',
+  MEMBER_KICK: 'action.memberKick',
+  RECALL_MESSAGE: 'action.recallMessage',
+  EDIT_MESSAGE: 'action.editMessage',
+  GET_GROUP_INFO: 'action.getGroupInfo',
+} as const
+
+export interface ActionHandlerAiOptions {
+  getConfig: () => Config
+  contextStore: ChatContextStore
+  stateStore: AiNarrationStateStore
+  engine: RollNarrationEngine
+}
 
 function resolveTargetChannelId(
-  bot: Bot,
   targetType: 'group' | 'private',
   targetId: string,
   explicitChannelId?: string,
 ): string {
   if (explicitChannelId) return explicitChannelId
   if (targetType === 'private') {
-    if (targetId.startsWith('private:')) return targetId
-    return `private:${targetId}`
+    return targetId.startsWith('private:') ? targetId : `private:${targetId}`
   }
   return targetId
 }
 
-export function registerActionHandlers(
-  ctx: Context,
-  rpc: LoopbackRpcServer,
-  referrers: ReferrerStore,
-): Array<() => void> {
-  const log = ctx.logger('sealdice:action')
+function extractMessageIds(sentMessages: unknown): string[] {
+  if (!Array.isArray(sentMessages)) return []
+  return sentMessages.map((msg: any) => String(msg?.id ?? '')).filter(Boolean)
+}
 
-  const requireBot = (botSid: string): Bot => {
-    const bot = ctx.bots.get(botSid)
-    if (!bot) {
-      throw new RpcError(-32004, `Bot not found: ${botSid}`)
-    }
-    return bot
+async function maybeApplyAiNarration(
+  params: SendMessageActionParams,
+  bot: Bot,
+  wireElements: WireElement[],
+  ai: ActionHandlerAiOptions | undefined,
+  log: ReturnType<Context['logger']>,
+): Promise<{ wireElements: WireElement[]; finalText?: string }> {
+  if (!ai || wireElements.length === 0) {
+    return { wireElements }
   }
 
-  const disposers: Array<() => void> = []
-
-  disposers.push(
-    rpc.handle<SendMessageActionParams, { messageIds: string[] }>(
-      'action.sendMessage',
-      async (params) => {
-        const bot = requireBot(params.botSid)
-        const wireElements =
-          params.elements && params.elements.length > 0
-            ? params.elements
-            : parseSealTextToWireElements(params.text ?? '')
-        const { nodes, quoteId: inlineQuoteId } = wireElementsToSatori(wireElements)
-
-        if (nodes.length === 0) {
-          return { messageIds: [] }
-        }
-
-        const referrer = referrers.get(params.referrerKey, params.botSid)
-        const sendOpts: SendOptions = {}
-        const quote = params.quoteId || inlineQuoteId
-        if (quote) sendOpts.quote = quote
-        if (referrer !== undefined) sendOpts.referrer = referrer
-
-        let sent
-        if (params.targetType === 'private' && !params.channelId && bot.sendPrivateMessage) {
-          sent = await bot.sendPrivateMessage(params.targetId, nodes, sendOpts)
-        } else {
-          const channelId = resolveTargetChannelId(
-            bot,
-            params.targetType,
-            params.targetId,
-            params.channelId,
-          )
-          sent = await bot.sendMessage(channelId, nodes, sendOpts)
-        }
-
-        const messageIds = Array.isArray(sent)
-          ? sent.map((m: any) => String(m?.id ?? '')).filter(Boolean)
-          : []
-        return { messageIds }
-      },
-    ),
+  const aiConfig = ai.getConfig().aiNarration
+  const trigger = ai.contextStore.peekTrigger(
+    params.botSid,
+    params.targetType,
+    params.targetId,
+    params.referrerKey,
   )
+  const detected = detectRollReply(params, wireElements, trigger)
+  if (!detected) {
+    return { wireElements }
+  }
 
-  disposers.push(
-    rpc.handle<SendForwardActionParams, { ok: boolean; messageIds?: string[] }>(
-      'action.sendForward',
-      async (params) => {
-        const bot = requireBot(params.botSid)
-        const channelId = resolveTargetChannelId(bot, params.targetType, params.targetId)
-        const referrer = referrers.get(params.referrerKey, params.botSid)
-        const sendOpts: SendOptions = referrer !== undefined ? { referrer } : {}
+  const policy = ai.stateStore.resolvePolicy(params.targetType, detected.groupId, aiConfig)
+  if (!policy.isEnabled) {
+    return { wireElements }
+  }
 
-        const nodeElements = params.nodes.map((node) => {
-          const { nodes: bodyNodes } = wireElementsToSatori(
-            parseSealTextToWireElements(node.content),
-          )
-          return h(
-            'message',
-            {},
-            [
-              h('author', { id: node.uin, name: node.name }),
-              ...(bodyNodes.length > 0 ? bodyNodes : [h.text(node.content)]),
-            ],
-          )
-        })
+  const startedAtMs = Date.now()
+  const narrationContext: RollNarrationContext = {
+    botSid: params.botSid,
+    platform: bot.platform,
+    targetType: params.targetType,
+    targetId: params.targetId,
+    groupId: detected.groupId,
+    groupName: detected.groupName,
+    userId: detected.userId,
+    playerName: detected.playerName,
+    triggerCommand: detected.triggerCommand,
+    originalText: detected.originalText,
+    mode: policy.mode,
+    ...(policy.stylePrompt ? { stylePrompt: policy.stylePrompt } : {}),
+    commandKind: detected.commandKind,
+    ...(detected.commandInfo ? { commandInfo: detected.commandInfo } : {}),
+    ...(detected.ruleSystem ? { ruleSystem: detected.ruleSystem } : {}),
+    isHiddenRoll: detected.isHiddenRoll,
+    recentMessages: detected.recentMessages,
+  }
 
-        try {
-          const sent = await bot.sendMessage(channelId, [h('message', { forward: true }, nodeElements)], sendOpts)
-          const messageIds = Array.isArray(sent)
-            ? sent.map((m: any) => String(m?.id ?? '')).filter(Boolean)
-            : []
-          return { ok: true, messageIds }
-        } catch (err) {
-          log.warn(`sendForward failed on ${params.botSid}, falling back to plain text: ${String(err)}`)
-          const merged = params.nodes.map((n) => `[${n.name}] ${n.content}`).join('\n')
-          const sent = await bot.sendMessage(channelId, [h.text(merged)], sendOpts)
-          const messageIds = Array.isArray(sent)
-            ? sent.map((m: any) => String(m?.id ?? '')).filter(Boolean)
-            : []
-          return { ok: true, messageIds }
-        }
-      },
-    ),
-  )
+  const outcome = await ai.engine.narrate(narrationContext, aiConfig, log)
+  const elapsedMs = Date.now() - startedAtMs
+  if (outcome.finalText && outcome.finalText !== detected.originalText) {
+    log.info(
+      `AI roll narration applied via ${outcome.usedNarrator} (${policy.mode}, ${elapsedMs}ms${outcome.personaName ? `, persona=${outcome.personaName}` : ''}${outcome.hasPreservedGuardTriggered ? ', guard-fallback' : ''})`,
+    )
+    return {
+      wireElements: applyNarratedTextToWireElements(wireElements, outcome.finalText),
+      finalText: outcome.finalText,
+    }
+  }
 
-  disposers.push(
-    rpc.handle<SendFileActionParams, { ok: boolean }>('action.sendFile', async (params) => {
-      const bot = requireBot(params.botSid)
-      const channelId = resolveTargetChannelId(bot, params.targetType, params.targetId)
-      const referrer = referrers.get(params.referrerKey, params.botSid)
-      const src = /^(https?|file|data):\/\//i.test(params.path)
-        ? params.path
-        : pathToFileURL(params.path).href
-      const title = params.filename || path.basename(params.path)
-      await bot.sendMessage(
-        channelId,
-        [h.file(src, { title })],
-        referrer !== undefined ? { referrer } : undefined,
+  if (outcome.fallbackReason) {
+    log.warn(
+      `AI roll narration fell back to native SealDice reply (${outcome.usedNarrator}, ${elapsedMs}ms): ${outcome.fallbackReason}`,
+    )
+  }
+  return { wireElements }
+}
+
+async function invokeGroupAdminAction(
+  bot: Bot,
+  botSid: string,
+  actionName: string,
+  ntqqAction: (ntqqGroups: any) => Promise<void> | undefined,
+  fallbackAction: (internal: any) => Promise<void> | undefined,
+  log: ReturnType<Context['logger']>,
+): Promise<{ isOk: boolean }> {
+  const ntqq = internalOf(bot, 'ntqq') as any
+  if (ntqq?.groups) {
+    const promise = ntqqAction(ntqq.groups)
+    if (promise) {
+      await promise
+      return { isOk: true }
+    }
+  }
+  const botInternal = (bot as any).internal
+  if (botInternal) {
+    const promise = fallbackAction(botInternal)
+    if (promise) {
+      await promise
+      return { isOk: true }
+    }
+  }
+  log.debug(`${actionName} is not supported on ${botSid}`)
+  return { isOk: false }
+}
+
+function createSendMessageHandler(
+  requireBot: (botSid: string) => Bot,
+  referrers: ReferrerStore,
+  ai: ActionHandlerAiOptions | undefined,
+  log: ReturnType<Context['logger']>,
+) {
+  return async (
+    params: SendMessageActionParams,
+  ): Promise<{ messageIds: string[]; finalText?: string }> => {
+    const bot = requireBot(params.botSid)
+    const initialElements =
+      params.elements && params.elements.length > 0
+        ? params.elements
+        : parseSealTextToWireElements(params.text ?? '')
+
+    const { wireElements, finalText } = await maybeApplyAiNarration(
+      params,
+      bot,
+      initialElements,
+      ai,
+      log,
+    )
+
+    const { nodes, quoteId: inlineQuoteId } = wireElementsToSatori(wireElements)
+    if (nodes.length === 0) {
+      return { messageIds: [] }
+    }
+
+    const referrer = referrers.get(params.referrerKey, params.botSid)
+    const sendOptions: SendOptions = {}
+    const quoteId = params.quoteId || inlineQuoteId
+    if (quoteId) sendOptions.quote = quoteId
+    if (referrer !== undefined) sendOptions.referrer = referrer
+
+    let sentMessages: unknown
+    if (params.targetType === 'private' && !params.channelId && bot.sendPrivateMessage) {
+      sentMessages = await bot.sendPrivateMessage(params.targetId, nodes, sendOptions)
+    } else {
+      const channelId = resolveTargetChannelId(
+        params.targetType,
+        params.targetId,
+        params.channelId,
       )
-      return { ok: true }
-    }),
-  )
+      sentMessages = await bot.sendMessage(channelId, nodes, sendOptions)
+    }
 
-  disposers.push(
-    rpc.handle<SetGroupCardActionParams, { ok: boolean }>('action.setGroupCard', async (params) => {
+    return {
+      messageIds: extractMessageIds(sentMessages),
+      ...(finalText ? { finalText } : {}),
+    }
+  }
+}
+
+function createSendForwardHandler(
+  requireBot: (botSid: string) => Bot,
+  referrers: ReferrerStore,
+  log: ReturnType<Context['logger']>,
+) {
+  return async (
+    params: SendForwardActionParams,
+  ): Promise<{ isOk: boolean; messageIds?: string[] }> => {
+    const bot = requireBot(params.botSid)
+    const channelId = resolveTargetChannelId(params.targetType, params.targetId)
+    const referrer = referrers.get(params.referrerKey, params.botSid)
+    const sendOptions: SendOptions = referrer !== undefined ? { referrer } : {}
+
+    const nodeElements = params.nodes.map((node) => {
+      const { nodes: bodyNodes } = wireElementsToSatori(parseSealTextToWireElements(node.content))
+      return h('message', {}, [
+        h('author', { id: node.uin, name: node.name }),
+        ...(bodyNodes.length > 0 ? bodyNodes : [h.text(node.content)]),
+      ])
+    })
+
+    try {
+      const sentMessages = await bot.sendMessage(
+        channelId,
+        [h('message', { forward: true }, nodeElements)],
+        sendOptions,
+      )
+      return { isOk: true, messageIds: extractMessageIds(sentMessages) }
+    } catch (err) {
+      log.warn(
+        `sendForward failed on ${params.botSid}, falling back to plain text: ${formatErrorMessage(err)}`,
+      )
+      const mergedText = params.nodes.map((node) => `[${node.name}] ${node.content}`).join('\n')
+      const sentMessages = await bot.sendMessage(channelId, [h.text(mergedText)], sendOptions)
+      return { isOk: true, messageIds: extractMessageIds(sentMessages) }
+    }
+  }
+}
+
+function createSendFileHandler(requireBot: (botSid: string) => Bot, referrers: ReferrerStore) {
+  return async (params: SendFileActionParams): Promise<{ isOk: boolean }> => {
+    const bot = requireBot(params.botSid)
+    const channelId = resolveTargetChannelId(params.targetType, params.targetId)
+    const referrer = referrers.get(params.referrerKey, params.botSid)
+    const fileSrc = FILE_URI_RE.test(params.path) ? params.path : pathToFileURL(params.path).href
+    const title = params.filename || path.basename(params.path)
+    await bot.sendMessage(
+      channelId,
+      [h.file(fileSrc, { title })],
+      referrer !== undefined ? { referrer } : undefined,
+    )
+    return { isOk: true }
+  }
+}
+
+function registerGroupAdminHandlers(
+  rpc: LoopbackRpcServer,
+  requireBot: (botSid: string) => Bot,
+  log: ReturnType<Context['logger']>,
+): Array<() => void> {
+  return [
+    rpc.handle<SetGroupCardActionParams, { isOk: boolean }>(
+      RPC_ACTION.SET_GROUP_CARD,
+      async (params) => {
+        const bot = requireBot(params.botSid)
+        return invokeGroupAdminAction(
+          bot,
+          params.botSid,
+          'setGroupCard',
+          (groups) =>
+            groups.setMemberCard?.(params.groupId, params.userId, params.cardName),
+          (internal) =>
+            typeof internal.setGroupCard === 'function'
+              ? internal.setGroupCard(params.groupId, params.userId, params.cardName)
+              : undefined,
+          log,
+        )
+      },
+    ),
+
+    rpc.handle<GroupActionParams, { isOk: boolean }>(RPC_ACTION.QUIT_GROUP, async (params) => {
       const bot = requireBot(params.botSid)
-      const ntqq = internalOf(bot, 'ntqq') as any
-      if (ntqq?.groups?.setMemberCard) {
-        await ntqq.groups.setMemberCard(params.groupId, params.userId, params.cardName)
-        return { ok: true }
-      }
-      if (typeof (bot as any).internal?.setGroupCard === 'function') {
-        await (bot as any).internal.setGroupCard(params.groupId, params.userId, params.cardName)
-        return { ok: true }
-      }
-      log.debug(`setGroupCard is not supported on ${params.botSid}`)
-      return { ok: false }
+      return invokeGroupAdminAction(
+        bot,
+        params.botSid,
+        'quitGroup',
+        (groups) => groups.quit?.(params.groupId),
+        (internal) =>
+          typeof internal.quitGroup === 'function' ? internal.quitGroup(params.groupId) : undefined,
+        log,
+      )
     }),
-  )
 
-  disposers.push(
-    rpc.handle<GroupActionParams, { ok: boolean }>('action.quitGroup', async (params) => {
+    rpc.handle<MemberBanActionParams, { isOk: boolean }>(RPC_ACTION.MEMBER_BAN, async (params) => {
       const bot = requireBot(params.botSid)
-      const ntqq = internalOf(bot, 'ntqq') as any
-      if (ntqq?.groups?.quit) {
-        await ntqq.groups.quit(params.groupId)
-        return { ok: true }
-      }
-      if (typeof (bot as any).internal?.quitGroup === 'function') {
-        await (bot as any).internal.quitGroup(params.groupId)
-        return { ok: true }
-      }
-      log.debug(`quitGroup is not supported on ${params.botSid}`)
-      return { ok: false }
+      if (!bot.muteGuildMember) return { isOk: false }
+      await bot.muteGuildMember(
+        params.groupId,
+        params.userId,
+        Math.max(0, params.durationSec) * MS_PER_SECOND,
+      )
+      return { isOk: true }
     }),
-  )
 
-  disposers.push(
-    rpc.handle<MemberBanActionParams, { ok: boolean }>('action.memberBan', async (params) => {
-      const bot = requireBot(params.botSid)
-      if (!bot.muteGuildMember) return { ok: false }
-      await bot.muteGuildMember(params.groupId, params.userId, Math.max(0, params.durationSec) * 1000)
-      return { ok: true }
-    }),
-  )
+    rpc.handle<MemberKickActionParams, { isOk: boolean }>(
+      RPC_ACTION.MEMBER_KICK,
+      async (params) => {
+        const bot = requireBot(params.botSid)
+        if (!bot.kickGuildMember) return { isOk: false }
+        await bot.kickGuildMember(params.groupId, params.userId)
+        return { isOk: true }
+      },
+    ),
 
-  disposers.push(
-    rpc.handle<MemberKickActionParams, { ok: boolean }>('action.memberKick', async (params) => {
-      const bot = requireBot(params.botSid)
-      if (!bot.kickGuildMember) return { ok: false }
-      await bot.kickGuildMember(params.groupId, params.userId)
-      return { ok: true }
-    }),
-  )
+    rpc.handle<RecallMessageActionParams, { isOk: boolean }>(
+      RPC_ACTION.RECALL_MESSAGE,
+      async (params) => {
+        const bot = requireBot(params.botSid)
+        if (!bot.deleteMessage) return { isOk: false }
+        await bot.deleteMessage(params.channelId, params.messageId)
+        return { isOk: true }
+      },
+    ),
 
-  disposers.push(
-    rpc.handle<RecallMessageActionParams, { ok: boolean }>('action.recallMessage', async (params) => {
-      const bot = requireBot(params.botSid)
-      if (!bot.deleteMessage) return { ok: false }
-      await bot.deleteMessage(params.channelId, params.messageId)
-      return { ok: true }
-    }),
-  )
+    rpc.handle<EditMessageActionParams, { isOk: boolean }>(
+      RPC_ACTION.EDIT_MESSAGE,
+      async (params) => {
+        const bot = requireBot(params.botSid)
+        const editFn = (bot as any).editMessage
+        if (typeof editFn !== 'function') return { isOk: false }
+        await editFn.call(bot, params.channelId, params.messageId, [h.text(params.text)])
+        return { isOk: true }
+      },
+    ),
 
-  disposers.push(
-    rpc.handle<EditMessageActionParams, { ok: boolean }>('action.editMessage', async (params) => {
-      const bot = requireBot(params.botSid)
-      const editFn = (bot as any).editMessage
-      if (typeof editFn !== 'function') return { ok: false }
-      await editFn.call(bot, params.channelId, params.messageId, [h.text(params.text)])
-      return { ok: true }
-    }),
-  )
-
-  disposers.push(
-    rpc.handle<GroupActionParams, GroupInfoResult>('action.getGroupInfo', async (params) => {
+    rpc.handle<GroupActionParams, GroupInfoResult>(RPC_ACTION.GET_GROUP_INFO, async (params) => {
       const bot = requireBot(params.botSid)
       if (bot.getGuild) {
         try {
@@ -232,12 +361,37 @@ export function registerActionHandlers(
             groupName: guild?.name ?? '',
           }
         } catch (err) {
-          log.debug(`getGuild(${params.groupId}) failed: ${String(err)}`)
+          log.debug(`getGuild(${params.groupId}) failed: ${formatErrorMessage(err)}`)
         }
       }
       return { groupId: params.groupId, groupName: '' }
     }),
-  )
+  ]
+}
 
-  return disposers
+/**
+ * Register all outbound Core -> Host JSON-RPC `action.*` handlers on the loopback RPC server.
+ */
+export function registerActionHandlers(
+  ctx: Context,
+  rpc: LoopbackRpcServer,
+  referrers: ReferrerStore,
+  ai?: ActionHandlerAiOptions,
+): Array<() => void> {
+  const log = ctx.logger('sealdice:action')
+
+  const requireBot = (botSid: string): Bot => {
+    const bot = ctx.bots.get(botSid)
+    if (!bot) {
+      throw new RpcError(RPC_ERROR_CODE.BOT_NOT_FOUND, `Bot not found: ${botSid}`)
+    }
+    return bot
+  }
+
+  return [
+    rpc.handle(RPC_ACTION.SEND_MESSAGE, createSendMessageHandler(requireBot, referrers, ai, log)),
+    rpc.handle(RPC_ACTION.SEND_FORWARD, createSendForwardHandler(requireBot, referrers, log)),
+    rpc.handle(RPC_ACTION.SEND_FILE, createSendFileHandler(requireBot, referrers)),
+    ...registerGroupAdminHandlers(rpc, requireBot, log),
+  ]
 }

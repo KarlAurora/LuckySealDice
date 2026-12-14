@@ -35,9 +35,12 @@
   "scripts": {
     "build": "tsc -p .",
     "dev": "tsc -p . --watch",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "prepack": "npm run build",
     "sealdice:patch": "node scripts/apply-sealdice-patch.mjs",
-    "deploy:local": "node scripts/deploy-local-llbot.mjs"
+    "deploy:local": "node scripts/deploy-local-llbot.mjs",
+    "pack:plugin": "node scripts/pack-plugin.mjs"
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -76,7 +79,8 @@
         "http"
       ],
       "optional": [
-        "webuiServer"
+        "webuiServer",
+        "ai"
       ],
       "implements": [
         "sealdice"

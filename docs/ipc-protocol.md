@@ -96,7 +96,7 @@ Core 连通 WebSocket 并完成 `DiceManager` 初始化后发送，通知 Host �
     "coreVersion": "1.5.0-llbot",
     "pid": 12345,
     "webuiAddr": "127.0.0.1:13211",
-    "capabilities": ["sync-execute", "forward", "referrer", "dice-roll"]
+    "capabilities": ["sync-execute", "forward", "referrer", "dice-roll", "dice-execute", "action-meta"]
   }
   ```
 - **Result**：
@@ -202,7 +202,7 @@ Host 卸载插件或重启配置前调用，Core 立即落盘数据库、关闭�
 
 | Method | Params | Result |
 |---|---|---|
-| `action.sendMessage` | `{ botSid, targetType: "group"\|"private", targetId, channelId?, text?, elements?, quoteId?, referrerKey?, flag? }` | `{ messageIds: string[] }` |
+| `action.sendMessage` | `{ botSid, targetType: "group"\|"private", targetId, channelId?, text?, elements?, quoteId?, referrerKey?, flag?, meta?: { commandInfo?, commandHideFlag?, ruleSystem?, playerName?, groupName? } }` | `{ messageIds: string[], finalText?: string }` |
 | `action.sendForward` | `{ botSid, targetType: "group"\|"private", targetId, nodes: { name, uin, content }[], referrerKey? }` | `{ ok: boolean, messageIds?: string[] }` |
 | `action.sendFile` | `{ botSid, targetType: "group"\|"private", targetId, path, filename?, referrerKey? }` | `{ ok: boolean }` |
 | `action.setGroupCard` | `{ botSid, groupId, userId, cardName }` | `{ ok: boolean }` |

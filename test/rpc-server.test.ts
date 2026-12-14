@@ -79,4 +79,40 @@ describe('protocol/rpc-server', () => {
 
     client.close()
   })
+
+  it('does not invoke onDisconnect when a replaced older client closes', async () => {
+    let disconnectCount = 0
+    server = new LoopbackRpcServer({
+      defaultTimeoutMs: 2_000,
+      onDisconnect: () => {
+        disconnectCount += 1
+      },
+    })
+    const { url, token } = await server.start()
+
+    const first = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } })
+    await new Promise<void>((resolve, reject) => {
+      first.once('open', () => resolve())
+      first.once('error', reject)
+    })
+
+    const second = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } })
+    await new Promise<void>((resolve, reject) => {
+      second.once('open', () => resolve())
+      second.once('error', reject)
+    })
+
+    await new Promise<void>((resolve) => {
+      if (first.readyState === WebSocket.CLOSED) return resolve()
+      first.once('close', () => resolve())
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(server.isConnected).toBe(true)
+    expect(disconnectCount).toBe(0)
+
+    second.close()
+    await new Promise((r) => setTimeout(r, 40))
+    expect(disconnectCount).toBe(1)
+  })
 })

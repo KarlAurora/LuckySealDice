@@ -74,12 +74,12 @@ describe.skipIf(!hasLocalBinary)('Live compiled sealdice-core-llbot sidecar E2E'
 
       // 1. Live dice.status RPC
       const status = await service.getCoreStatus()
-      expect(status.ready).toBe(true)
+      expect(status.isReady).toBe(true)
       expect(status.endpoints.some((e) => e.botSid === 'ntqq:20260001')).toBe(true)
 
       // 2. Live dice.roll RPC (direct dicescript evaluation)
       const rollRes = await service.roll('3d6+2')
-      expect(rollRes.ok).toBe(true)
+      expect(rollRes.isOk).toBe(true)
       expect(Number(rollRes.value)).toBeGreaterThanOrEqual(5)
       expect(Number(rollRes.value)).toBeLessThanOrEqual(20)
 
@@ -93,6 +93,33 @@ describe.skipIf(!hasLocalBinary)('Live compiled sealdice-core-llbot sidecar E2E'
       expect(bot.sent[0].channelId).toBe('99887766')
       expect(bot.sent[0].content).toMatch(/1d100|D100|掷出了/i)
       expect(downstreamSeen).not.toContain('.r 1d100')
+
+      // 3b. Enable AI roll narration with live Go sidecar and verify real commandInfo metadata + result preservation
+      expect(snapshot.capabilities).toContain('action-meta')
+      service.config.aiNarration.enabled = true
+      let liveRollCtx: any = null
+      const disposeNarrator = service.registerRollNarrator('live-test-ai', async (rollCtx) => {
+        liveRollCtx = rollCtx
+        return '【AI自定义文案】古宅木门吱呀作响，骰子的落点决定了你的命运。'
+      })
+      try {
+        const beforeLen = bot.sent.length
+        await bot.receive('.r 1d100 推开古宅大门', {
+          userId: '10086',
+          name: '测试调查员',
+          guildId: '99887766',
+        })
+        await waitFor(() => bot.sent.length >= beforeLen + 1, 5_000, 50)
+        const narratedMsg = bot.sent[beforeLen].content
+        expect(narratedMsg).toMatch(/1d100|D100|掷出了/i)
+        expect(narratedMsg).toContain('【AI自定义文案】古宅木门吱呀作响')
+        expect(liveRollCtx).not.toBeNull()
+        expect(liveRollCtx.commandInfo?.cmd).toBe('roll')
+        expect(liveRollCtx.triggerCommand).toContain('推开古宅大门')
+      } finally {
+        disposeNarrator()
+        service.config.aiNarration.enabled = false
+      }
 
       // 4. Normal chat message passes through to downstream middleware
       const normalReplies = await bot.receive('今天跑什么团？', {
@@ -110,7 +137,7 @@ describe.skipIf(!hasLocalBinary)('Live compiled sealdice-core-llbot sidecar E2E'
         nickname: '调查员',
         message: '.r 1d20',
       })
-      expect(execRes.handled).toBe(true)
+      expect(execRes.isHandled).toBe(true)
       expect(execRes.replies.length).toBeGreaterThanOrEqual(1)
 
       // 6. Verify SealDice internal WebUI is reachable locally

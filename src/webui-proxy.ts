@@ -1,11 +1,17 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { SealDiceService } from './service.js'
+import { isTimingSafeEqual } from './utils/crypto.js'
+import { formatErrorMessage } from './utils/error.js'
 
 const API_PREFIX = '/api/lucky-sealdice'
 const PUBLIC_UI_PREFIX = '/lucky-sealdice-ui'
+const NATIVE_UI_REDIRECT_PATH = './old-ui/'
 const UI_COOKIE_NAME = 'lsd_ui_session'
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000
+const BOOTSTRAP_TOKEN_TTL_MS = 5 * 60 * 1000
+const SECRET_RANDOM_BYTES = 24
+const MS_PER_SECOND = 1_000
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -20,35 +26,84 @@ const HOP_BY_HOP_HEADERS = new Set([
   'cookie',
 ])
 
-function jsonOk(data: unknown, status = 200): Response {
+const STRIPPED_UPSTREAM_HEADERS = new Set([
+  ...HOP_BY_HOP_HEADERS,
+  'content-security-policy',
+  'x-frame-options',
+  'content-encoding',
+  'content-length',
+])
+
+function createJsonSuccessResponse(data: unknown, status = 200): Response {
   return Response.json({ success: true, data }, { status })
 }
 
-function jsonErr(message: string, status = 400): Response {
+function createJsonErrorResponse(message: string, status = 400): Response {
   return Response.json({ success: false, message }, { status })
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8')
-  const bufB = Buffer.from(b, 'utf8')
-  if (bufA.length !== bufB.length) return false
-  return timingSafeEqual(bufA, bufB)
+async function readJsonBody<T>(
+  request: Request,
+): Promise<{ isOk: true; value: T } | { isOk: false; response: Response }> {
+  try {
+    return { isOk: true, value: (await request.json()) as T }
+  } catch {
+    return { isOk: false, response: createJsonErrorResponse('Invalid JSON request body', 400) }
+  }
 }
 
 function extractRelativePath(pathname: string, prefix: string): string {
-  const idx = pathname.indexOf(prefix)
-  return idx >= 0 ? pathname.slice(idx) : pathname
+  const prefixIdx = pathname.indexOf(prefix)
+  return prefixIdx >= 0 ? pathname.slice(prefixIdx) : pathname
 }
 
-function parseCookie(header: string | null, name: string): string | null {
+function parseCookie(header: string | null, cookieName: string): string | null {
   if (!header) return null
   for (const part of header.split(';')) {
-    const eq = part.indexOf('=')
-    if (eq < 0) continue
-    const k = part.slice(0, eq).trim()
-    if (k === name) return part.slice(eq + 1).trim()
+    const eqIdx = part.indexOf('=')
+    if (eqIdx < 0) continue
+    if (part.slice(0, eqIdx).trim() === cookieName) {
+      return part.slice(eqIdx + 1).trim()
+    }
   }
   return null
+}
+
+class UiSessionManager {
+  private readonly cookieSecret = randomBytes(SECRET_RANDOM_BYTES).toString('hex')
+  private readonly bootstrapTokens = new Map<string, number>()
+
+  mintBootstrapToken(): string {
+    this.pruneExpiredTokens()
+    const token = randomBytes(SECRET_RANDOM_BYTES).toString('hex')
+    this.bootstrapTokens.set(token, Date.now() + BOOTSTRAP_TOKEN_TTL_MS)
+    return token
+  }
+
+  consumeBootstrapToken(token: string): boolean {
+    this.pruneExpiredTokens()
+    const expiresAt = this.bootstrapTokens.get(token)
+    if (!expiresAt || Date.now() > expiresAt) return false
+    this.bootstrapTokens.delete(token)
+    return true
+  }
+
+  createSessionCookieHeader(): string {
+    const maxAgeSec = Math.floor(SESSION_TTL_MS / MS_PER_SECOND)
+    return `${UI_COOKIE_NAME}=${this.cookieSecret}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`
+  }
+
+  hasValidSessionCookie(request: Request): boolean {
+    const cookieValue = parseCookie(request.headers.get('cookie'), UI_COOKIE_NAME)
+    return Boolean(cookieValue && isTimingSafeEqual(cookieValue, this.cookieSecret))
+  }
+
+  private pruneExpiredTokens(): void {
+    const nowMs = Date.now()
+    for (const [token, expiresAt] of this.bootstrapTokens.entries()) {
+      if (nowMs > expiresAt) this.bootstrapTokens.delete(token)
+    }
+  }
 }
 
 async function proxyToSealDiceWebUI(
@@ -61,9 +116,9 @@ async function proxyToSealDiceWebUI(
   const targetUrl = `http://${webuiAddr}${upstreamPath}${incomingUrl.search}`
 
   const headers = new Headers()
-  for (const [k, v] of request.headers.entries()) {
-    if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase())) {
-      headers.set(k, v)
+  for (const [headerName, headerValue] of request.headers.entries()) {
+    if (!HOP_BY_HOP_HEADERS.has(headerName.toLowerCase())) {
+      headers.set(headerName, headerValue)
     }
   }
 
@@ -80,180 +135,215 @@ async function proxyToSealDiceWebUI(
   try {
     upstream = await fetch(targetUrl, init)
   } catch (err) {
-    return jsonErr(
-      `Failed to reach SealDice WebUI at ${webuiAddr}: ${err instanceof Error ? err.message : String(err)}`,
+    return createJsonErrorResponse(
+      `Failed to reach SealDice WebUI at ${webuiAddr}: ${formatErrorMessage(err)}`,
       502,
     )
   }
 
-  const respHeaders = new Headers()
-  for (const [k, v] of upstream.headers.entries()) {
-    const lower = k.toLowerCase()
-    if (
-      HOP_BY_HOP_HEADERS.has(lower) ||
-      lower === 'content-security-policy' ||
-      lower === 'x-frame-options' ||
-      lower === 'content-encoding' ||
-      lower === 'content-length'
-    ) {
-      continue
-    }
-    if (lower === 'location' && v.startsWith('/')) {
+  const responseHeaders = new Headers()
+  for (const [headerName, headerValue] of upstream.headers.entries()) {
+    const lowerName = headerName.toLowerCase()
+    if (STRIPPED_UPSTREAM_HEADERS.has(lowerName)) continue
+
+    if (lowerName === 'location' && headerValue.startsWith('/')) {
       // Convert absolute upstream redirects (e.g. /old-ui/) into relative paths so the
       // browser preserves LLBot's `/i/<instance>/lucky-sealdice-ui/` mount prefix.
       const depth = Math.max(0, upstreamPath.replace(/^\/+/, '').split('/').length - 1)
-      const back = depth > 0 ? '../'.repeat(depth) : './'
-      respHeaders.set('location', `${back}${v.replace(/^\/+/, '')}`)
+      const relativePrefix = depth > 0 ? '../'.repeat(depth) : './'
+      responseHeaders.set('location', `${relativePrefix}${headerValue.replace(/^\/+/, '')}`)
       continue
     }
-    respHeaders.set(k, v)
+    responseHeaders.set(headerName, headerValue)
   }
 
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: respHeaders,
+    headers: responseHeaders,
   })
 }
 
-export function attachWebUIRoutes(ctx: Context, service: SealDiceService): void {
-  const cookieSecret = randomBytes(24).toString('hex')
-  const bootstrapTokens = new Map<string, number>()
-
-  const pruneTokens = () => {
-    const now = Date.now()
-    for (const [token, exp] of bootstrapTokens.entries()) {
-      if (now > exp) bootstrapTokens.delete(token)
+async function handleStatusRoute(service: SealDiceService): Promise<Response> {
+  const runtime = service.getRuntimeSnapshot()
+  let core = null
+  if (service.isReady) {
+    try {
+      core = await service.getCoreStatus()
+    } catch {
+      core = null
     }
   }
+  const aiNarration = await service.getAiNarrationStatusAsync()
+  return createJsonSuccessResponse({
+    runtime,
+    core,
+    isProxyEnabled: service.config.enableWebUIProxy,
+    aiNarration,
+  })
+}
 
-  // 1. Authenticated plugin control & status API under `/api/lucky-sealdice`
+async function handleControlRoute(
+  service: SealDiceService,
+  action: 'start' | 'stop' | 'restart',
+): Promise<Response> {
+  try {
+    if (action === 'start') await service.start()
+    else if (action === 'stop') await service.stop('webui-stop')
+    else await service.restart()
+    return createJsonSuccessResponse({ runtime: service.getRuntimeSnapshot() })
+  } catch (err) {
+    return createJsonErrorResponse(formatErrorMessage(err), 500)
+  }
+}
+
+async function handleRollRoute(service: SealDiceService, request: Request): Promise<Response> {
+  const parsedBody = await readJsonBody<{ expr?: string }>(request)
+  if (!parsedBody.isOk) return parsedBody.response
+
+  const expr = String(parsedBody.value?.expr ?? '').trim()
+  if (!expr) return createJsonErrorResponse('Missing dice expression "expr"', 400)
+
+  try {
+    return createJsonSuccessResponse(await service.roll(expr))
+  } catch (err) {
+    return createJsonErrorResponse(formatErrorMessage(err), 500)
+  }
+}
+
+async function handleAiPreviewRoute(service: SealDiceService, request: Request): Promise<Response> {
+  const parsedBody = await readJsonBody<{
+    triggerCommand?: string
+    originalText?: string
+    playerName?: string
+    groupName?: string
+    mode?: 'append' | 'rewrite'
+    stylePrompt?: string
+  }>(request)
+  if (!parsedBody.isOk) return parsedBody.response
+
+  const body = parsedBody.value
+  const originalText = String(body?.originalText ?? '').trim()
+  if (!originalText) {
+    return createJsonErrorResponse('Missing "originalText" for AI narration preview', 400)
+  }
+
+  const mode = body?.mode === 'append' || body?.mode === 'rewrite' ? body.mode : undefined
+  try {
+    const result = await service.previewRollNarration({
+      originalText,
+      ...(body?.triggerCommand ? { triggerCommand: String(body.triggerCommand) } : {}),
+      ...(body?.playerName ? { playerName: String(body.playerName) } : {}),
+      ...(body?.groupName ? { groupName: String(body.groupName) } : {}),
+      ...(mode ? { mode } : {}),
+      ...(body?.stylePrompt ? { stylePrompt: String(body.stylePrompt) } : {}),
+    })
+    return createJsonSuccessResponse(result)
+  } catch (err) {
+    return createJsonErrorResponse(formatErrorMessage(err), 500)
+  }
+}
+
+async function handleApiRequest(
+  request: Request,
+  service: SealDiceService,
+  sessions: UiSessionManager,
+): Promise<Response> {
+  const url = new URL(request.url)
+  const relativePath = extractRelativePath(url.pathname, API_PREFIX)
+
+  if (relativePath === `${API_PREFIX}/status` && request.method === 'GET') {
+    return handleStatusRoute(service)
+  }
+  if (relativePath === `${API_PREFIX}/logs` && request.method === 'GET') {
+    return createJsonSuccessResponse({ lines: service.getRecentLogs() })
+  }
+  if (relativePath === `${API_PREFIX}/ui-session` && request.method === 'POST') {
+    if (!service.config.enableWebUIProxy) {
+      return createJsonErrorResponse('SealDice WebUI proxy is disabled in plugin configuration', 403)
+    }
+    if (!service.processManager.currentWebuiAddr) {
+      return createJsonErrorResponse('SealDice core is not running yet', 503)
+    }
+    const token = sessions.mintBootstrapToken()
+    return createJsonSuccessResponse({ authPath: `${PUBLIC_UI_PREFIX}/_auth?s=${token}` })
+  }
+  if (relativePath === `${API_PREFIX}/control/start` && request.method === 'POST') {
+    return handleControlRoute(service, 'start')
+  }
+  if (relativePath === `${API_PREFIX}/control/stop` && request.method === 'POST') {
+    return handleControlRoute(service, 'stop')
+  }
+  if (relativePath === `${API_PREFIX}/control/restart` && request.method === 'POST') {
+    return handleControlRoute(service, 'restart')
+  }
+  if (relativePath === `${API_PREFIX}/roll` && request.method === 'POST') {
+    return handleRollRoute(service, request)
+  }
+  if (relativePath === `${API_PREFIX}/ai-preview` && request.method === 'POST') {
+    return handleAiPreviewRoute(service, request)
+  }
+
+  return createJsonErrorResponse(`Not found: ${relativePath}`, 404)
+}
+
+async function handlePublicUiRequest(
+  request: Request,
+  service: SealDiceService,
+  sessions: UiSessionManager,
+): Promise<Response> {
+  if (!service.config.enableWebUIProxy) {
+    return createJsonErrorResponse('SealDice WebUI proxy is disabled in plugin configuration', 403)
+  }
+  const webuiAddr = service.processManager.currentWebuiAddr
+  if (!webuiAddr) {
+    return createJsonErrorResponse('SealDice core is not running yet', 503)
+  }
+
+  const url = new URL(request.url)
+  const relativePath = extractRelativePath(url.pathname, PUBLIC_UI_PREFIX)
+  const subPath = relativePath.slice(PUBLIC_UI_PREFIX.length) || '/'
+
+  // Exchange short-lived bootstrap token for an HttpOnly session cookie, then redirect into ./old-ui/.
+  if (subPath === '/_auth' && request.method === 'GET') {
+    const token = url.searchParams.get('s') ?? ''
+    if (!sessions.consumeBootstrapToken(token)) {
+      return createJsonErrorResponse('Invalid or expired UI session token', 403)
+    }
+    const headers = new Headers({
+      Location: NATIVE_UI_REDIRECT_PATH,
+      'Cache-Control': 'no-store',
+      'Set-Cookie': sessions.createSessionCookieHeader(),
+    })
+    return new Response(null, { status: 302, headers })
+  }
+
+  if (!sessions.hasValidSessionCookie(request)) {
+    return createJsonErrorResponse('Unauthorized SealDice WebUI session', 403)
+  }
+
+  if (subPath === '/') {
+    return new Response(null, { status: 302, headers: { Location: NATIVE_UI_REDIRECT_PATH } })
+  }
+
+  return proxyToSealDiceWebUI(request, webuiAddr, subPath)
+}
+
+/**
+ * Mount LuckySealDice's authenticated WebUI API routes and cookie-protected reverse proxy
+ * for the embedded SealDice native console.
+ */
+export function attachWebUIRoutes(ctx: Context, service: SealDiceService): void {
+  const sessions = new UiSessionManager()
+
   ctx.webuiServer.route(API_PREFIX, {
-    async fetch(request: Request): Promise<Response> {
-      const url = new URL(request.url)
-      const relativePath = extractRelativePath(url.pathname, API_PREFIX)
-
-      if (relativePath === `${API_PREFIX}/status` && request.method === 'GET') {
-        const runtime = service.getRuntimeSnapshot()
-        let core = null
-        if (service.isReady) {
-          try {
-            core = await service.getCoreStatus()
-          } catch {
-            core = null
-          }
-        }
-        return jsonOk({
-          runtime,
-          core,
-          proxyEnabled: service.config.enableWebUIProxy,
-        })
-      }
-
-      if (relativePath === `${API_PREFIX}/logs` && request.method === 'GET') {
-        return jsonOk({ lines: service.getRecentLogs() })
-      }
-
-      if (relativePath === `${API_PREFIX}/ui-session` && request.method === 'POST') {
-        if (!service.config.enableWebUIProxy) {
-          return jsonErr('SealDice WebUI proxy is disabled in plugin configuration', 403)
-        }
-        if (!service.processManager.currentWebuiAddr) {
-          return jsonErr('SealDice core is not running yet', 503)
-        }
-        pruneTokens()
-        const token = randomBytes(24).toString('hex')
-        bootstrapTokens.set(token, Date.now() + 5 * 60 * 1000)
-        return jsonOk({
-          authPath: `${PUBLIC_UI_PREFIX}/_auth?s=${token}`,
-        })
-      }
-
-      if (relativePath === `${API_PREFIX}/control/start` && request.method === 'POST') {
-        try {
-          await service.start()
-          return jsonOk({ runtime: service.getRuntimeSnapshot() })
-        } catch (err) {
-          return jsonErr(err instanceof Error ? err.message : String(err), 500)
-        }
-      }
-
-      if (relativePath === `${API_PREFIX}/control/stop` && request.method === 'POST') {
-        await service.stop('webui-stop')
-        return jsonOk({ runtime: service.getRuntimeSnapshot() })
-      }
-
-      if (relativePath === `${API_PREFIX}/control/restart` && request.method === 'POST') {
-        try {
-          await service.restart()
-          return jsonOk({ runtime: service.getRuntimeSnapshot() })
-        } catch (err) {
-          return jsonErr(err instanceof Error ? err.message : String(err), 500)
-        }
-      }
-
-      if (relativePath === `${API_PREFIX}/roll` && request.method === 'POST') {
-        try {
-          const body = (await request.json()) as { expr?: string }
-          const expr = String(body?.expr ?? '').trim()
-          if (!expr) return jsonErr('Missing dice expression "expr"', 400)
-          const result = await service.roll(expr)
-          return jsonOk(result)
-        } catch (err) {
-          return jsonErr(err instanceof Error ? err.message : String(err), 500)
-        }
-      }
-
-      return jsonErr(`Not found: ${relativePath}`, 404)
-    },
+    fetch: (request: Request) => handleApiRequest(request, service, sessions),
   })
 
-  // 2. Cookie-authenticated reverse proxy for SealDice native WebUI under `/lucky-sealdice-ui`
   ctx.webuiServer.route(
     PUBLIC_UI_PREFIX,
     {
-      async fetch(request: Request): Promise<Response> {
-        if (!service.config.enableWebUIProxy) {
-          return jsonErr('SealDice WebUI proxy is disabled in plugin configuration', 403)
-        }
-        const webuiAddr = service.processManager.currentWebuiAddr
-        if (!webuiAddr) {
-          return jsonErr('SealDice core is not running yet', 503)
-        }
-
-        const url = new URL(request.url)
-        const relativePath = extractRelativePath(url.pathname, PUBLIC_UI_PREFIX)
-        const subPath = relativePath.slice(PUBLIC_UI_PREFIX.length) || '/'
-
-        // Exchange short-lived bootstrap token (minted by authenticated /api/lucky-sealdice/ui-session)
-        // for an HttpOnly session cookie, then redirect relatively into ./old-ui/.
-        if (subPath === '/_auth' && request.method === 'GET') {
-          pruneTokens()
-          const token = url.searchParams.get('s') ?? ''
-          const exp = bootstrapTokens.get(token)
-          if (!exp || Date.now() > exp) {
-            return jsonErr('Invalid or expired UI session token', 403)
-          }
-          bootstrapTokens.delete(token)
-          const headers = new Headers({
-            Location: './old-ui/',
-            'Cache-Control': 'no-store',
-            'Set-Cookie': `${UI_COOKIE_NAME}=${cookieSecret}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
-          })
-          return new Response(null, { status: 302, headers })
-        }
-
-        const cookieVal = parseCookie(request.headers.get('cookie'), UI_COOKIE_NAME)
-        if (!cookieVal || !safeEqual(cookieVal, cookieSecret)) {
-          return jsonErr('Unauthorized SealDice WebUI session', 403)
-        }
-
-        if (subPath === '/' || subPath === '') {
-          return new Response(null, { status: 302, headers: { Location: './old-ui/' } })
-        }
-
-        return proxyToSealDiceWebUI(request, webuiAddr, subPath)
-      },
+      fetch: (request: Request) => handlePublicUiRequest(request, service, sessions),
     },
     { public: true },
   )

@@ -4,6 +4,7 @@ node_modules/
 # Build outputs
 lib/
 dist/
+*.tgz
 *.tsbuildinfo
 
 # Local runtime & downloaded binaries
