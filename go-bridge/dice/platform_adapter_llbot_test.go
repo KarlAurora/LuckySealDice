@@ -239,7 +239,7 @@ func TestLLBotElementRoundTripAndBoundedImageStream(t *testing.T) {
 	wireIn := []LLBotWireElement{
 		{Type: "text", Text: "hello "},
 		{Type: "at", ID: "12345"},
-		{Type: "at", ID: "all", All: true},
+		{Type: "at", ID: "all", IsAll: true},
 		{Type: "quote", ID: "msg-1", SenderID: "99"},
 		{Type: "face", ID: "14"},
 		{Type: "poke", Target: "88"},
@@ -255,7 +255,7 @@ func TestLLBotElementRoundTripAndBoundedImageStream(t *testing.T) {
 	if len(wireOut) != len(wireIn) {
 		t.Fatalf("expected %d round-tripped wire elements, got %d", len(wireIn), len(wireOut))
 	}
-	if wireOut[2].Type != "at" || !wireOut[2].All {
+	if wireOut[2].Type != "at" || !wireOut[2].IsAll {
 		t.Fatalf("expected @all preserved, got %#v", wireOut[2])
 	}
 
@@ -367,4 +367,28 @@ func TestLLBotAdapterReferrerCacheEvictionAndConcurrentScopes(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestExtractLLBotChannelIDAndUnboundClientError(t *testing.T) {
+	groupCtx := &MsgContext{
+		Group:  &GroupInfo{GroupID: "QQ-Group:998877"},
+		Player: &GroupPlayerInfo{UserID: "QQ:12345"},
+	}
+	if got := extractLLBotChannelID(groupCtx); got != "998877" {
+		t.Fatalf("expected group channel 998877, got %q", got)
+	}
+
+	privateFlagCtx := &MsgContext{
+		IsPrivate: true,
+		Group:     &GroupInfo{GroupID: "PG-QQ:12345"},
+		Player:    &GroupPlayerInfo{UserID: "QQ:12345"},
+	}
+	if got := extractLLBotChannelID(privateFlagCtx); got != "private:12345" {
+		t.Fatalf("expected private channel private:12345, got %q", got)
+	}
+
+	unboundAdapter := &PlatformAdapterLLBot{BotSid: "ntqq:unbound"}
+	if err := unboundAdapter.callAction(rpcActionRecallMsg, map[string]any{}, nil); err != errIPCClientUnbound {
+		t.Fatalf("expected errIPCClientUnbound, got %v", err)
+	}
 }

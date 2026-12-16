@@ -7,6 +7,8 @@ import {
 
 const POLL_INTERVAL_PANEL_MS = 5000
 const POLL_INTERVAL_DASHBOARD_MS = 6000
+const PANEL_PAGE_ORDER = 45
+const DASHBOARD_CARD_ORDER = 60
 
 const API_ROUTES = {
   STATUS: '/api/lucky-sealdice/status',
@@ -14,7 +16,10 @@ const API_ROUTES = {
   UI_SESSION: '/api/lucky-sealdice/ui-session',
   ROLL: '/api/lucky-sealdice/roll',
   AI_PREVIEW: '/api/lucky-sealdice/ai-preview',
-  control: (action) => `/api/lucky-sealdice/control/${action}`,
+}
+
+function buildControlRoute(action) {
+  return `/api/lucky-sealdice/control/${action}`
 }
 
 const STATE_LABELS = {
@@ -45,6 +50,11 @@ const DEFAULT_AI_SAMPLE_RESULT = '测试调查员进行侦察检定: D100=3/60 �
 const STACK_GAP_16_STYLE = { display: 'flex', flexDirection: 'column', gap: 16 }
 const STACK_GAP_8_STYLE = { display: 'flex', flexDirection: 'column', gap: 8 }
 const CARD_STACK_STYLE = { padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }
+const OVERVIEW_GRID_STYLE = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+  gap: 16,
+}
 const ROW_BETWEEN_STYLE = { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }
 const ROW_WRAP_GAP_8_STYLE = { display: 'flex', gap: 8, flexWrap: 'wrap' }
 const PRE_OUTPUT_STYLE = { margin: 0, whiteSpace: 'pre-wrap', fontSize: 13 }
@@ -77,21 +87,7 @@ function formatAiStatusSummary(aiStatus) {
     ? '全局已开启'
     : '全局未开启（可在设置开启或在群内发 .aidice on）'
   const modeLabel = aiStatus.mode === 'rewrite' ? 'AI 融合改写' : '保留原结果+附带文案'
-
-  let engineLabel = '未检测到 LuckyGemini / 未配置 API Key'
-  if (aiStatus.hasCustomNarrator) {
-    engineLabel = `外部插件(${aiStatus.customNarratorName})`
-  } else if (
-    (aiStatus.providerSource === 'auto' || aiStatus.providerSource === 'llbot-ai') &&
-    aiStatus.isLlbotAiAvailable
-  ) {
-    const selectedAi = aiStatus.llbotAiSelected?.ai || aiStatus.llbotAiServices?.[0]?.name || 'ctx.ai'
-    const selectedModel = aiStatus.llbotAiSelected?.model || aiStatus.llbotAiServices?.[0]?.model || ''
-    engineLabel = `LLBot AI (${selectedAi}${selectedModel ? ` / ${selectedModel}` : ''})`
-  } else if (aiStatus.isBuiltinConfigured) {
-    engineLabel = aiStatus.model || '本地 Bridge 默认模型'
-  }
-
+  const engineLabel = aiStatus.activeBackendLabel || '未检测到可用 AI 服务'
   const personaLabel = aiStatus.persona?.personaName
     ? `LuckyGemini (${aiStatus.persona.personaName}${aiStatus.persona.styleName ? ` / ${aiStatus.persona.styleName}` : ''})`
     : '自定义提示词'
@@ -150,6 +146,97 @@ function useSealDiceStatus(intervalMs = POLL_INTERVAL_PANEL_MS) {
   }, [refresh, intervalMs])
 
   return { statusData, errorMessage, refresh }
+}
+
+function useSealDicePanelController() {
+  const ctx = usePluginContext()
+  const { statusData, errorMessage, refresh } = useSealDiceStatus(POLL_INTERVAL_PANEL_MS)
+  const [isControlBusy, setIsControlBusy] = useState(false)
+  const [activeTab, setActiveTab] = useState('overview')
+  const [logs, setLogs] = useState([])
+  const [logsError, setLogsError] = useState('')
+  const [iframeSrc, setIframeSrc] = useState('')
+  const [iframeError, setIframeError] = useState('')
+
+  const runControlAction = async (action) => {
+    setIsControlBusy(true)
+    try {
+      await ctx.api(buildControlRoute(action), { method: 'POST' })
+      ctx.toast(`已执行 ${action}`, 'success')
+      setIframeSrc('')
+      await refresh()
+    } catch (err) {
+      ctx.toast(formatError(err), 'error')
+    } finally {
+      setIsControlBusy(false)
+    }
+  }
+
+  const loadLogs = useCallback(async () => {
+    setLogsError('')
+    try {
+      const response = await ctx.api(API_ROUTES.LOGS)
+      setLogs(Array.isArray(response?.lines) ? response.lines : [])
+    } catch (err) {
+      setLogsError(formatError(err))
+    }
+  }, [ctx])
+
+  const openNativeWebUI = useCallback(async () => {
+    setIframeError('')
+    try {
+      const response = await ctx.api(API_ROUTES.UI_SESSION, { method: 'POST' })
+      const resolvedUrl = ctx.url ? ctx.url(response.authPath) : response.authPath
+      setIframeSrc(resolvedUrl)
+    } catch (err) {
+      setIframeError(formatError(err))
+    }
+  }, [ctx])
+
+  const runtime = statusData?.runtime || {}
+  const core = statusData?.core || null
+  const aiStatus = statusData?.aiNarration || null
+  const isProxyEnabled = Boolean(statusData?.isProxyEnabled)
+  const isCoreRunning = runtime.state === 'running'
+  const stateLabel = STATE_LABELS[runtime.state] || runtime.state || '读取中'
+
+  useEffect(() => {
+    if (activeTab === 'logs') void loadLogs()
+  }, [activeTab, loadLogs])
+
+  // Reset iframe session whenever the sidecar leaves running state (e.g. crash/auto-restart)
+  // so reopening the console mints a fresh bootstrap session against the new WebUI port.
+  useEffect(() => {
+    if (!isCoreRunning && iframeSrc) {
+      setIframeSrc('')
+    }
+  }, [isCoreRunning, iframeSrc])
+
+  useEffect(() => {
+    if (activeTab === 'webui' && isProxyEnabled && isCoreRunning && !iframeSrc) {
+      void openNativeWebUI()
+    }
+  }, [activeTab, isProxyEnabled, isCoreRunning, iframeSrc, openNativeWebUI])
+
+  return {
+    runtime,
+    core,
+    aiStatus,
+    stateLabel,
+    errorMessage,
+    isProxyEnabled,
+    isCoreRunning,
+    isControlBusy,
+    activeTab,
+    setActiveTab,
+    logs,
+    logsError,
+    iframeSrc,
+    iframeError,
+    runControlAction,
+    loadLogs,
+    openNativeWebUI,
+  }
 }
 
 function SealDiceDashboardCard() {
@@ -236,6 +323,25 @@ function CoreControlHeader({ runtime, stateLabel, isControlBusy, onControl }) {
   )
 }
 
+function PanelTabsBar({ activeTab, onSelectTab }) {
+  return h(
+    'div',
+    { style: { display: 'flex', gap: 8 } },
+    PANEL_TABS.map(([tabKey, label]) =>
+      h(
+        'button',
+        {
+          key: tabKey,
+          type: 'button',
+          className: activeTab === tabKey ? 'btn-primary' : 'btn-glass',
+          onClick: () => onSelectTab(tabKey),
+        },
+        label,
+      ),
+    ),
+  )
+}
+
 function QuickRollCard() {
   const ctx = usePluginContext()
   const [rollExpr, setRollExpr] = useState(DEFAULT_ROLL_EXPR)
@@ -314,6 +420,42 @@ function SyncedEndpointsCard({ core }) {
   )
 }
 
+function AiNarrationStatusHeader({ aiStatus }) {
+  return h(
+    'div',
+    { style: { ...ROW_BETWEEN_STYLE, flexWrap: 'wrap', gap: 8 } },
+    h('h3', { className: 'text-theme', style: { margin: 0, fontSize: 15 } }, 'AI 掷骰自定义文案状态与预览'),
+    h(
+      'div',
+      { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+      h('span', { className: 'text-theme-muted', style: { fontSize: 12 } }, formatAiStatusSummary(aiStatus)),
+      aiStatus && !aiStatus.isEnabled
+        ? h(
+            HashPageLink,
+            { page: 'settings', style: { fontSize: 12, padding: '4px 10px' } },
+            '前往设置开启',
+          )
+        : null,
+    ),
+  )
+}
+
+function AiNarrationPreviewResult({ output }) {
+  if (!output) return null
+  const metaParts = [
+    `执行引擎：${output.usedNarrator || '-'}`,
+    ...(output.personaName ? [`同步人设：${output.personaName}`] : []),
+    ...(output.hasPreservedGuardTriggered ? ['已触发原结果兜底保护'] : []),
+    ...(output.fallbackReason ? [`回退原因：${output.fallbackReason}`] : []),
+  ]
+  return h(
+    'div',
+    { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+    h('span', { className: 'text-theme-muted', style: { fontSize: 12 } }, metaParts.join(' · ')),
+    h('pre', { className: 'text-theme-secondary', style: PRE_OUTPUT_STYLE }, output.finalText || '(无输出)'),
+  )
+}
+
 function AiNarrationPreviewCard({ aiStatus }) {
   const ctx = usePluginContext()
   const [aiSampleCmd, setAiSampleCmd] = useState(DEFAULT_AI_SAMPLE_CMD)
@@ -349,23 +491,7 @@ function AiNarrationPreviewCard({ aiStatus }) {
   return h(
     'div',
     { className: 'card', style: { ...CARD_STACK_STYLE, gridColumn: '1 / -1' } },
-    h(
-      'div',
-      { style: { ...ROW_BETWEEN_STYLE, flexWrap: 'wrap', gap: 8 } },
-      h('h3', { className: 'text-theme', style: { margin: 0, fontSize: 15 } }, 'AI 掷骰自定义文案状态与预览'),
-      h(
-        'div',
-        { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-        h('span', { className: 'text-theme-muted', style: { fontSize: 12 } }, formatAiStatusSummary(aiStatus)),
-        aiStatus && !aiStatus.isEnabled
-          ? h(
-              HashPageLink,
-              { page: 'settings', style: { fontSize: 12, padding: '4px 10px' } },
-              '前往设置开启',
-            )
-          : null,
-      ),
-    ),
+    h(AiNarrationStatusHeader, { aiStatus }),
     h(
       'div',
       { style: ROW_WRAP_GAP_8_STYLE },
@@ -405,26 +531,7 @@ function AiNarrationPreviewCard({ aiStatus }) {
       placeholder: '模拟海豹原始掷骰/检定结果',
       onChange: (event) => setAiSampleResult(event.target.value),
     }),
-    aiPreviewOutput
-      ? h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          h(
-            'span',
-            { className: 'text-theme-muted', style: { fontSize: 12 } },
-            `执行引擎：${aiPreviewOutput.usedNarrator || '-'}${
-              aiPreviewOutput.personaName ? ` · 同步人设：${aiPreviewOutput.personaName}` : ''
-            }${
-              aiPreviewOutput.hasPreservedGuardTriggered ? ' · 已触发原结果兜底保护' : ''
-            }${aiPreviewOutput.fallbackReason ? ` · 回退原因：${aiPreviewOutput.fallbackReason}` : ''}`,
-          ),
-          h(
-            'pre',
-            { className: 'text-theme-secondary', style: PRE_OUTPUT_STYLE },
-            aiPreviewOutput.finalText || '(无输出)',
-          ),
-        )
-      : null,
+    h(AiNarrationPreviewResult, { output: aiPreviewOutput }),
   )
 }
 
@@ -497,124 +604,55 @@ function CoreLogsTab({ logs, logsError, onRefresh }) {
 }
 
 function SealDicePanelPage() {
-  const ctx = usePluginContext()
-  const { statusData, errorMessage, refresh } = useSealDiceStatus(POLL_INTERVAL_PANEL_MS)
-  const [isControlBusy, setIsControlBusy] = useState(false)
-  const [activeTab, setActiveTab] = useState('overview')
-  const [logs, setLogs] = useState([])
-  const [logsError, setLogsError] = useState('')
-  const [iframeSrc, setIframeSrc] = useState('')
-  const [iframeError, setIframeError] = useState('')
-
-  const runControlAction = async (action) => {
-    setIsControlBusy(true)
-    try {
-      await ctx.api(API_ROUTES.control(action), { method: 'POST' })
-      ctx.toast(`已执行 ${action}`, 'success')
-      setIframeSrc('')
-      await refresh()
-    } catch (err) {
-      ctx.toast(formatError(err), 'error')
-    } finally {
-      setIsControlBusy(false)
-    }
-  }
-
-  const loadLogs = useCallback(async () => {
-    setLogsError('')
-    try {
-      const response = await ctx.api(API_ROUTES.LOGS)
-      setLogs(Array.isArray(response?.lines) ? response.lines : [])
-    } catch (err) {
-      setLogsError(formatError(err))
-    }
-  }, [ctx])
-
-  const openNativeWebUI = useCallback(async () => {
-    setIframeError('')
-    try {
-      const response = await ctx.api(API_ROUTES.UI_SESSION, { method: 'POST' })
-      const resolvedUrl = ctx.url ? ctx.url(response.authPath) : response.authPath
-      setIframeSrc(resolvedUrl)
-    } catch (err) {
-      setIframeError(formatError(err))
-    }
-  }, [ctx])
-
-  useEffect(() => {
-    if (activeTab === 'logs') void loadLogs()
-  }, [activeTab, loadLogs])
-
-  const runtime = statusData?.runtime || {}
-  const core = statusData?.core || null
-  const aiStatus = statusData?.aiNarration || null
-  const isProxyEnabled = Boolean(statusData?.isProxyEnabled)
-  const isCoreRunning = runtime.state === 'running'
-  const stateLabel = STATE_LABELS[runtime.state] || runtime.state || '读取中'
-
-  // Reset iframe session whenever the sidecar leaves running state (e.g. crash/auto-restart)
-  // so reopening the console mints a fresh bootstrap session against the new WebUI port.
-  useEffect(() => {
-    if (!isCoreRunning && iframeSrc) {
-      setIframeSrc('')
-    }
-  }, [isCoreRunning, iframeSrc])
-
-  useEffect(() => {
-    if (activeTab === 'webui' && isProxyEnabled && isCoreRunning && !iframeSrc) {
-      void openNativeWebUI()
-    }
-  }, [activeTab, isProxyEnabled, isCoreRunning, iframeSrc, openNativeWebUI])
+  const controller = useSealDicePanelController()
 
   return h(
     'div',
     { style: STACK_GAP_16_STYLE },
-    errorMessage ? h(StatusNotice, null, `连接插件后端失败：${errorMessage}`) : null,
-    runtime.lastError
-      ? h(StatusNotice, { action: '前往设置', page: 'settings' }, `海豹核心提示：${runtime.lastError}`)
+    controller.errorMessage
+      ? h(StatusNotice, null, `连接插件后端失败：${controller.errorMessage}`)
       : null,
-    h(CoreControlHeader, {
-      runtime,
-      stateLabel,
-      isControlBusy,
-      onControl: runControlAction,
-    }),
-    h(
-      'div',
-      { style: { display: 'flex', gap: 8 } },
-      PANEL_TABS.map(([tabKey, label]) =>
-        h(
-          'button',
-          {
-            key: tabKey,
-            type: 'button',
-            className: activeTab === tabKey ? 'btn-primary' : 'btn-glass',
-            onClick: () => setActiveTab(tabKey),
-          },
-          label,
-        ),
-      ),
-    ),
-    activeTab === 'overview'
+    controller.runtime.lastError
       ? h(
-          'div',
-          { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 } },
-          h(QuickRollCard),
-          h(SyncedEndpointsCard, { core }),
-          h(AiNarrationPreviewCard, { aiStatus }),
+          StatusNotice,
+          { action: '前往设置', page: 'settings' },
+          `海豹核心提示：${controller.runtime.lastError}`,
         )
       : null,
-    activeTab === 'webui'
+    h(CoreControlHeader, {
+      runtime: controller.runtime,
+      stateLabel: controller.stateLabel,
+      isControlBusy: controller.isControlBusy,
+      onControl: controller.runControlAction,
+    }),
+    h(PanelTabsBar, {
+      activeTab: controller.activeTab,
+      onSelectTab: controller.setActiveTab,
+    }),
+    controller.activeTab === 'overview'
+      ? h(
+          'div',
+          { style: OVERVIEW_GRID_STYLE },
+          h(QuickRollCard),
+          h(SyncedEndpointsCard, { core: controller.core }),
+          h(AiNarrationPreviewCard, { aiStatus: controller.aiStatus }),
+        )
+      : null,
+    controller.activeTab === 'webui'
       ? h(NativeWebUITab, {
-          isProxyEnabled,
-          isCoreRunning,
-          iframeSrc,
-          iframeError,
-          onReload: openNativeWebUI,
+          isProxyEnabled: controller.isProxyEnabled,
+          isCoreRunning: controller.isCoreRunning,
+          iframeSrc: controller.iframeSrc,
+          iframeError: controller.iframeError,
+          onReload: controller.openNativeWebUI,
         })
       : null,
-    activeTab === 'logs'
-      ? h(CoreLogsTab, { logs, logsError, onRefresh: loadLogs })
+    controller.activeTab === 'logs'
+      ? h(CoreLogsTab, {
+          logs: controller.logs,
+          logsError: controller.logsError,
+          onRefresh: controller.loadLogs,
+        })
       : null,
   )
 }
@@ -625,7 +663,7 @@ export default function apply(ctx) {
     id: 'panel',
     title: '海豹骰',
     icon: 'dice-5',
-    order: 45,
+    order: PANEL_PAGE_ORDER,
     component: SealDicePanelPage,
   })
   ctx.page({
@@ -640,7 +678,7 @@ export default function apply(ctx) {
     title: '海豹骰核心',
     icon: 'dice-5',
     size: 'normal',
-    order: 60,
+    order: DASHBOARD_CARD_ORDER,
     component: SealDiceDashboardCard,
   })
 }

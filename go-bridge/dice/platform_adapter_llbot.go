@@ -1,6 +1,8 @@
 package dice
 
 import (
+	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -10,8 +12,10 @@ import (
 const (
 	llbotProtocolType = "llbot"
 
-	targetTypeGroup   = "group"
-	targetTypePrivate = "private"
+	targetTypeGroup        = "group"
+	targetTypePrivate      = "private"
+	privateGroupIDPrefix   = "PG-"
+	privateChannelIDPrefix = "private:"
 
 	rpcActionSendMessage  = "action.sendMessage"
 	rpcActionSendForward  = "action.sendForward"
@@ -27,6 +31,8 @@ const (
 	// Bound referrer cache size per adapter to prevent unbounded memory growth across long runs.
 	maxReferrersPerAdapter = 2048
 )
+
+var errIPCClientUnbound = errors.New("LLBot IPC client is not bound")
 
 type llbotExecScope struct {
 	referrerKey string
@@ -56,6 +62,10 @@ var (
 	_ PlatformAdapter  = (*PlatformAdapterLLBot)(nil)
 	_ forwardMsgSender = (*PlatformAdapterLLBot)(nil)
 )
+
+func llbotFormatTargetKey(targetType, rawTarget string) string {
+	return targetType + ":" + rawTarget
+}
 
 func (pa *PlatformAdapterLLBot) storeReferrerLocked(targetKey, referrerKey string) {
 	if pa.refByTarget == nil {
@@ -108,6 +118,20 @@ func (pa *PlatformAdapterLLBot) recordReplyAndReferrer(targetKey string) string 
 	return referrerKey
 }
 
+func (pa *PlatformAdapterLLBot) newTargetActionParams(targetType, targetID string) map[string]any {
+	rawTarget := llbotExtractRawID(targetID)
+	referrerKey := pa.recordReplyAndReferrer(llbotFormatTargetKey(targetType, rawTarget))
+	params := map[string]any{
+		"botSid":     pa.BotSid,
+		"targetType": targetType,
+		"targetId":   rawTarget,
+	}
+	if referrerKey != "" {
+		params["referrerKey"] = referrerKey
+	}
+	return params
+}
+
 func (pa *PlatformAdapterLLBot) withEndpointStateLock(fn func()) {
 	if pa.client != nil {
 		pa.client.withEndpointLock(fn)
@@ -124,13 +148,23 @@ func (pa *PlatformAdapterLLBot) logWarnf(format string, args ...any) {
 
 func (pa *PlatformAdapterLLBot) callAction(method string, params map[string]any, result any) error {
 	if pa.client == nil {
-		return nil
+		return errIPCClientUnbound
 	}
 	return pa.client.Call(method, params, result)
 }
 
 func extractLLBotChannelID(ctx *MsgContext) string {
-	if ctx != nil && ctx.Group != nil {
+	if ctx == nil {
+		return ""
+	}
+	isPrivateContext := ctx.IsPrivate || (ctx.Group != nil && strings.HasPrefix(ctx.Group.GroupID, privateGroupIDPrefix))
+	if isPrivateContext {
+		if ctx.Player != nil && ctx.Player.UserID != "" {
+			return privateChannelIDPrefix + llbotExtractRawID(ctx.Player.UserID)
+		}
+		return ""
+	}
+	if ctx.Group != nil && ctx.Group.GroupID != "" {
 		return llbotExtractRawID(ctx.Group.GroupID)
 	}
 	return ""
@@ -152,13 +186,13 @@ func (pa *PlatformAdapterLLBot) DoRelogin() bool {
 }
 
 // SetEnable updates the endpoint's enabled flag and connection state safely under the endpoint lock.
-func (pa *PlatformAdapterLLBot) SetEnable(enable bool) {
+func (pa *PlatformAdapterLLBot) SetEnable(isEnabled bool) {
 	pa.withEndpointStateLock(func() {
 		if pa.EndPoint == nil {
 			return
 		}
-		pa.EndPoint.Enable = enable
-		if enable && pa.client != nil && pa.client.IsConnected() {
+		pa.EndPoint.Enable = isEnabled
+		if isEnabled && pa.client != nil && pa.client.IsConnected() {
 			pa.EndPoint.State = StateConnected
 		} else {
 			pa.EndPoint.State = StateDisconnected
@@ -166,13 +200,14 @@ func (pa *PlatformAdapterLLBot) SetEnable(enable bool) {
 	})
 }
 
-func (pa *PlatformAdapterLLBot) notifyMessageSent(ctx *MsgContext, msgType, targetID, text, flag string) {
+func (pa *PlatformAdapterLLBot) notifyMessageSent(ctx *MsgContext, msgType, targetID, text, messageID, flag string) {
 	if pa.EndPoint == nil || pa.EndPoint.Session == nil || ctx == nil {
 		return
 	}
 	msg := &Message{
 		MessageType: msgType,
 		Platform:    pa.EndPoint.Platform,
+		RawID:       messageID,
 		Message:     text,
 		Sender: SenderBase{
 			UserID:   pa.EndPoint.UserID,
@@ -249,39 +284,34 @@ func (pa *PlatformAdapterLLBot) sendAction(
 	if pa.client == nil {
 		return
 	}
-	rawTarget := llbotExtractRawID(targetID)
-	referrerKey := pa.recordReplyAndReferrer(targetType + ":" + rawTarget)
-
-	params := map[string]any{
-		"botSid":     pa.BotSid,
-		"targetType": targetType,
-		"targetId":   rawTarget,
-	}
+	params := pa.newTargetActionParams(targetType, targetID)
 	if text != "" {
 		params["text"] = text
 	}
 	if len(elements) > 0 {
 		params["elements"] = elements
 	}
-	if referrerKey != "" {
-		params["referrerKey"] = referrerKey
-	}
 	if meta := buildLLBotActionMeta(ctx, targetType); meta != nil {
 		params["meta"] = meta
 	}
 
-	var resp struct {
-		FinalText string `json:"finalText"`
+	var sendResult struct {
+		MessageIDs []string `json:"messageIds"`
+		FinalText  string   `json:"finalText"`
 	}
-	if err := pa.callAction(rpcActionSendMessage, params, &resp); err != nil {
+	if err := pa.callAction(rpcActionSendMessage, params, &sendResult); err != nil {
 		pa.logWarnf("[LLBot] %s failed: %v", rpcActionSendMessage, err)
 		return
 	}
 	loggedText := text
-	if resp.FinalText != "" {
-		loggedText = resp.FinalText
+	if sendResult.FinalText != "" {
+		loggedText = sendResult.FinalText
 	}
-	pa.notifyMessageSent(ctx, targetType, targetID, loggedText, flag)
+	sentMessageID := ""
+	if len(sendResult.MessageIDs) > 0 {
+		sentMessageID = sendResult.MessageIDs[0]
+	}
+	pa.notifyMessageSent(ctx, targetType, targetID, loggedText, sentMessageID, flag)
 }
 
 // SendToPerson sends a plain text message to a private user via LLBot.
@@ -308,9 +338,6 @@ func (pa *PlatformAdapterLLBot) sendForward(targetType, targetID string, nodes [
 	if pa.client == nil || len(nodes) == 0 {
 		return false
 	}
-	rawTarget := llbotExtractRawID(targetID)
-	referrerKey := pa.recordReplyAndReferrer(targetType + ":" + rawTarget)
-
 	wireNodes := make([]map[string]string, 0, len(nodes))
 	for _, node := range nodes {
 		wireNodes = append(wireNodes, map[string]string{
@@ -319,23 +346,16 @@ func (pa *PlatformAdapterLLBot) sendForward(targetType, targetID string, nodes [
 			"content": node.Data.Content,
 		})
 	}
-	params := map[string]any{
-		"botSid":     pa.BotSid,
-		"targetType": targetType,
-		"targetId":   rawTarget,
-		"nodes":      wireNodes,
-	}
-	if referrerKey != "" {
-		params["referrerKey"] = referrerKey
-	}
+	params := pa.newTargetActionParams(targetType, targetID)
+	params["nodes"] = wireNodes
 
-	var resp struct {
+	var forwardResult struct {
 		IsOk bool `json:"isOk"`
 	}
-	if err := pa.callAction(rpcActionSendForward, params, &resp); err != nil {
+	if err := pa.callAction(rpcActionSendForward, params, &forwardResult); err != nil {
 		return false
 	}
-	return resp.IsOk
+	return forwardResult.IsOk
 }
 
 // SendGroupForwardMsg sends a merged forward message to a group.
@@ -352,15 +372,9 @@ func (pa *PlatformAdapterLLBot) sendFile(targetType, targetID, filePath string) 
 	if pa.client == nil {
 		return
 	}
-	rawTarget := llbotExtractRawID(targetID)
-	referrerKey := pa.recordReplyAndReferrer(targetType + ":" + rawTarget)
-	_ = pa.callAction(rpcActionSendFile, map[string]any{
-		"botSid":      pa.BotSid,
-		"targetType":  targetType,
-		"targetId":    rawTarget,
-		"path":        filePath,
-		"referrerKey": referrerKey,
-	}, nil)
+	params := pa.newTargetActionParams(targetType, targetID)
+	params["path"] = filePath
+	_ = pa.callAction(rpcActionSendFile, params, nil)
 }
 
 // SendFileToPerson uploads a local or remote file to a private user.
@@ -421,21 +435,22 @@ func (pa *PlatformAdapterLLBot) GetGroupInfoAsync(groupID string) {
 	diceInstance := pa.EndPoint.Session.Parent
 	rawGroupID := llbotExtractRawID(groupID)
 	go func() {
-		var resp struct {
+		var groupResult struct {
 			GroupName string `json:"groupName"`
 		}
 		if err := pa.callAction(rpcActionGetGroupInfo, map[string]any{
 			"botSid":  pa.BotSid,
 			"groupId": rawGroupID,
-		}, &resp); err != nil {
+		}, &groupResult); err != nil {
 			return
 		}
-		if resp.GroupName != "" && diceInstance.Parent != nil {
-			diceInstance.Parent.GroupNameCache.Store(groupID, &GroupNameCacheItem{Name: resp.GroupName})
-			if grp, ok := pa.EndPoint.Session.ServiceAtNew.Load(groupID); ok && grp != nil {
-				grp.GroupName = resp.GroupName
-				grp.MarkDirty(diceInstance)
-			}
+		if groupResult.GroupName == "" || diceInstance.Parent == nil {
+			return
+		}
+		diceInstance.Parent.GroupNameCache.Store(groupID, &GroupNameCacheItem{Name: groupResult.GroupName})
+		if groupInfo, ok := pa.EndPoint.Session.ServiceAtNew.Load(groupID); ok && groupInfo != nil {
+			groupInfo.GroupName = groupResult.GroupName
+			groupInfo.MarkDirty(diceInstance)
 		}
 	}()
 }

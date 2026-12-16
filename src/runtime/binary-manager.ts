@@ -1,4 +1,4 @@
-import { chmod, mkdir, rename, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { Config } from '../config.js'
@@ -21,6 +21,7 @@ const GITHUB_RELEASES_BASE_URL = 'https://github.com'
 const EXECUTABLE_FILE_MODE = 0o755
 const SAFE_TAG_REPLACE_RE = /[^a-zA-Z0-9._-]/g
 
+/** Normalized Go cross-compilation target metadata for a sidecar binary release asset. */
 export interface PlatformTarget {
   goos: string
   goarch: string
@@ -61,7 +62,7 @@ export function buildDownloadUrl(repo: string, tag: string, assetName: string, m
   return cleanMirror.endsWith('/') ? `${cleanMirror}${rawUrl}` : `${cleanMirror}/${rawUrl}`
 }
 
-async function fileExists(filePath: string): Promise<boolean> {
+async function isExistingFile(filePath: string): Promise<boolean> {
   try {
     const info = await stat(filePath)
     return info.isFile()
@@ -70,6 +71,7 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
+/** Resolution result identifying the sidecar executable path and where it was sourced from. */
 export interface BinaryResolveResult {
   binaryPath: string
   source: 'manual' | 'cache' | 'downloaded'
@@ -81,14 +83,10 @@ export interface BinaryResolveResult {
  * or GitHub Release download.
  */
 export class BinaryManager {
-  private readonly getConfig: () => Config
-
   constructor(
     private readonly ctx: Context,
-    configOrGetter: Config | (() => Config),
-  ) {
-    this.getConfig = typeof configOrGetter === 'function' ? configOrGetter : () => configOrGetter
-  }
+    private readonly getConfig: () => Config,
+  ) {}
 
   /** Locate or download the sidecar executable according to current plugin configuration. */
   async resolve(): Promise<BinaryResolveResult> {
@@ -97,7 +95,7 @@ export class BinaryManager {
     const explicitPath = config.binaryPath.trim()
 
     if (explicitPath) {
-      if (!(await fileExists(explicitPath))) {
+      if (!(await isExistingFile(explicitPath))) {
         throw new Error(`Configured sealdice-core binary not found: ${explicitPath}`)
       }
       return {
@@ -116,7 +114,7 @@ export class BinaryManager {
     const binDir = path.join(hostDir, 'bin', safeTag)
     const cachedPath = path.join(binDir, target.assetName)
 
-    if (await fileExists(cachedPath)) {
+    if (await isExistingFile(cachedPath)) {
       return {
         binaryPath: cachedPath,
         source: 'cache',
@@ -124,6 +122,20 @@ export class BinaryManager {
       }
     }
 
+    await this.downloadAndCacheBinary(config, target, binDir, cachedPath)
+    return {
+      binaryPath: cachedPath,
+      source: 'downloaded',
+      assetName: target.assetName,
+    }
+  }
+
+  private async downloadAndCacheBinary(
+    config: Config,
+    target: PlatformTarget,
+    binDir: string,
+    cachedPath: string,
+  ): Promise<void> {
     const downloadUrl = buildDownloadUrl(
       config.releaseRepo,
       config.releaseTag,
@@ -147,18 +159,20 @@ export class BinaryManager {
       throw new Error(`Downloaded sealdice-core binary is empty: ${downloadUrl}`)
     }
 
-    const tmpPath = `${cachedPath}.tmp-${Date.now()}`
-    await writeFile(tmpPath, Buffer.from(arrayBuf))
-    if (process.platform !== 'win32') {
-      await chmod(tmpPath, EXECUTABLE_FILE_MODE)
+    const tempPath = `${cachedPath}.tmp-${Date.now()}`
+    let isMoved = false
+    try {
+      await writeFile(tempPath, Buffer.from(arrayBuf))
+      if (process.platform !== 'win32') {
+        await chmod(tempPath, EXECUTABLE_FILE_MODE)
+      }
+      await rename(tempPath, cachedPath)
+      isMoved = true
+    } finally {
+      if (!isMoved) {
+        await rm(tempPath, { force: true }).catch(() => {})
+      }
     }
-    await rename(tmpPath, cachedPath)
     log.info(`Cached sealdice-core binary at ${cachedPath}`)
-
-    return {
-      binaryPath: cachedPath,
-      source: 'downloaded',
-      assetName: target.assetName,
-    }
   }
 }

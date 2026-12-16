@@ -15,7 +15,38 @@ const (
 	executeIdleTimeout  = 80 * time.Millisecond
 	executeSettleDelay  = 30 * time.Millisecond
 	captureChannelSize  = 8
+
+	groupRoleMember        = "member"
+	noticeTypeGuildAdded   = "guild-added"
+	noticeTypeGuildRemoved = "guild-removed"
+	noticeTypePoke         = "poke"
+
+	captureEndpointID     = "llbot-rpc-exec"
+	captureEndpointNick   = "SealDice"
+	captureEndpointUserID = "UI:1000"
+	capturePlatformUI     = "UI"
+	captureGroupPrefix    = "UI-Group:"
+	captureUserPrefix     = "UI:"
 )
+
+type llbotShutdownParams struct {
+	Reason string `json:"reason"`
+}
+
+type llbotBotSyncParams struct {
+	Bots []LLBotBotSnapshot `json:"bots"`
+}
+
+type llbotDiceRollParams struct {
+	Expr string `json:"expr"`
+}
+
+type llbotDiceExecuteParams struct {
+	GroupID  string `json:"groupId"`
+	UserID   string `json:"userId"`
+	Nickname string `json:"nickname"`
+	Message  string `json:"message"`
+}
 
 type llbotInboundMessage struct {
 	BotSid      string `json:"botSid"`
@@ -50,22 +81,15 @@ type llbotInboundNotice struct {
 
 func (c *LLBotIPCClient) dispatchIncoming(frame llbotRPCFrame) {
 	switch frame.Method {
-	case rpcMethodCorePing:
-		c.replyOK(frame.ID, map[string]any{"isOk": true, "ts": time.Now().UnixMilli()})
-
 	case rpcMethodCoreShutdown:
-		params, _ := decodeRPCParams[struct {
-			Reason string `json:"reason"`
-		}](frame.Params)
+		params, _ := decodeRPCParams[llbotShutdownParams](frame.Params)
 		c.replyOK(frame.ID, map[string]any{"isOk": true})
 		if c.onShutdown != nil {
 			go c.onShutdown(params.Reason)
 		}
 
 	case rpcMethodBotSync:
-		params, err := decodeRPCParams[struct {
-			Bots []LLBotBotSnapshot `json:"bots"`
-		}](frame.Params)
+		params, err := decodeRPCParams[llbotBotSyncParams](frame.Params)
 		if err != nil {
 			c.replyErr(frame.ID, rpcErrInvalidParams, "invalid bot.sync params: "+err.Error())
 			return
@@ -91,9 +115,7 @@ func (c *LLBotIPCClient) dispatchIncoming(frame llbotRPCFrame) {
 		c.replyOK(frame.ID, c.buildStatus())
 
 	case rpcMethodDiceRoll:
-		params, err := decodeRPCParams[struct {
-			Expr string `json:"expr"`
-		}](frame.Params)
+		params, err := decodeRPCParams[llbotDiceRollParams](frame.Params)
 		if err != nil {
 			c.replyErr(frame.ID, rpcErrInvalidParams, "invalid dice.roll params: "+err.Error())
 			return
@@ -101,17 +123,12 @@ func (c *LLBotIPCClient) dispatchIncoming(frame llbotRPCFrame) {
 		c.replyOK(frame.ID, c.handleDiceRoll(params.Expr))
 
 	case rpcMethodDiceExecute:
-		params, err := decodeRPCParams[struct {
-			GroupID  string `json:"groupId"`
-			UserID   string `json:"userId"`
-			Nickname string `json:"nickname"`
-			Message  string `json:"message"`
-		}](frame.Params)
+		params, err := decodeRPCParams[llbotDiceExecuteParams](frame.Params)
 		if err != nil {
 			c.replyErr(frame.ID, rpcErrInvalidParams, "invalid dice.execute params: "+err.Error())
 			return
 		}
-		c.replyOK(frame.ID, c.handleDiceExecute(params.GroupID, params.UserID, params.Nickname, params.Message))
+		c.replyOK(frame.ID, c.handleDiceExecute(params))
 
 	default:
 		c.replyErr(frame.ID, rpcErrMethodNotFound, "method not found: "+frame.Method)
@@ -132,13 +149,13 @@ func buildSealInboundMessage(inbound *llbotInboundMessage, sealPlatform string) 
 			rawGroup = inbound.ChannelID
 		}
 		groupID = llbotFormatGroupID(sealPlatform, rawGroup)
-		targetKey = targetTypeGroup + ":" + rawGroup
+		targetKey = llbotFormatTargetKey(targetTypeGroup, rawGroup)
 	} else {
-		targetKey = targetTypePrivate + ":" + inbound.Sender.UserID
+		targetKey = llbotFormatTargetKey(targetTypePrivate, inbound.Sender.UserID)
 	}
 
 	groupRole := inbound.Sender.GroupRole
-	if groupRole == "member" {
+	if groupRole == groupRoleMember {
 		groupRole = ""
 	}
 
@@ -225,7 +242,7 @@ func (c *LLBotIPCClient) handleInboundNotice(notice *llbotInboundNotice) {
 	}
 
 	switch notice.Type {
-	case "guild-added":
+	case noticeTypeGuildAdded:
 		diceInstance.ImSession.OnGroupJoined(msgCtx, &Message{
 			Time:        notice.Timestamp,
 			MessageType: targetTypeGroup,
@@ -235,13 +252,13 @@ func (c *LLBotIPCClient) handleInboundNotice(notice *llbotInboundNotice) {
 				UserID: llbotFormatUserID(sealPlatform, notice.OperatorID),
 			},
 		})
-	case "guild-removed":
+	case noticeTypeGuildRemoved:
 		diceInstance.ImSession.OnGroupLeave(msgCtx, &events.GroupLeaveEvent{
 			GroupID:    groupID,
 			UserID:     userID,
 			OperatorID: llbotFormatUserID(sealPlatform, notice.OperatorID),
 		})
-	case "poke":
+	case noticeTypePoke:
 		diceInstance.ImSession.OnPoke(msgCtx, &events.PokeEvent{
 			GroupID:   groupID,
 			SenderID:  userID,
@@ -280,21 +297,16 @@ func (c *LLBotIPCClient) handleDiceRoll(expr string) map[string]any {
 	return response
 }
 
-func (c *LLBotIPCClient) handleDiceExecute(groupID, userID, nickname, text string) map[string]any {
-	diceInstance := c.dm.GetDice()
-	if diceInstance == nil || diceInstance.ImSession == nil {
-		return map[string]any{"isHandled": false, "replies": []string{}}
-	}
-
+func newCaptureEndpoint(diceInstance *Dice) (*EndPointInfo, *llbotCaptureAdapter) {
 	capture := &llbotCaptureAdapter{
 		notifyCh: make(chan struct{}, captureChannelSize),
 	}
 	endpoint := &EndPointInfo{
 		EndPointInfoBase: EndPointInfoBase{
-			ID:           "llbot-rpc-exec",
-			Nickname:     "SealDice",
-			UserID:       "UI:1000",
-			Platform:     "UI",
+			ID:           captureEndpointID,
+			Nickname:     captureEndpointNick,
+			UserID:       captureEndpointUserID,
+			Platform:     capturePlatformUI,
 			ProtocolType: llbotProtocolType,
 			Enable:       true,
 			State:        StateConnected,
@@ -303,28 +315,41 @@ func (c *LLBotIPCClient) handleDiceExecute(groupID, userID, nickname, text strin
 		Adapter: capture,
 	}
 	capture.EndPoint = endpoint
+	return endpoint, capture
+}
 
+func buildCaptureMessage(params llbotDiceExecuteParams) *Message {
 	msgType := targetTypePrivate
 	normGroup := ""
-	if groupID != "" {
+	if params.GroupID != "" {
 		msgType = targetTypeGroup
-		normGroup = "UI-Group:" + groupID
+		normGroup = captureGroupPrefix + params.GroupID
 	}
+	nickname := params.Nickname
 	if nickname == "" {
-		nickname = userID
+		nickname = params.UserID
 	}
-
-	msg := &Message{
+	return &Message{
 		Time:        time.Now().Unix(),
 		MessageType: msgType,
 		GroupID:     normGroup,
-		Platform:    "UI",
-		Message:     text,
+		Platform:    capturePlatformUI,
+		Message:     params.Message,
 		Sender: SenderBase{
-			UserID:   "UI:" + userID,
+			UserID:   captureUserPrefix + params.UserID,
 			Nickname: nickname,
 		},
 	}
+}
+
+func (c *LLBotIPCClient) handleDiceExecute(params llbotDiceExecuteParams) map[string]any {
+	diceInstance := c.dm.GetDice()
+	if diceInstance == nil || diceInstance.ImSession == nil {
+		return map[string]any{"isHandled": false, "replies": []string{}}
+	}
+
+	endpoint, capture := newCaptureEndpoint(diceInstance)
+	msg := buildCaptureMessage(params)
 
 	beforeCmds := endpoint.CmdExecutedNum
 	diceInstance.ImSession.Execute(endpoint, msg, true)

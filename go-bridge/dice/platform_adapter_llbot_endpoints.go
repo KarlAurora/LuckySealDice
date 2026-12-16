@@ -24,6 +24,12 @@ func bindLLBotAdapter(
 	endpoint.Session = session
 }
 
+func saveDiceIfPruned(diceInstance *Dice, hasPruned bool) {
+	if hasPruned && diceInstance.IsAlreadyLoadConfig {
+		diceInstance.Save(false)
+	}
+}
+
 func (c *LLBotIPCClient) reclaimPersistedEndpointsLocked(diceInstance *Dice) bool {
 	seenKey := make(map[string]struct{}, len(c.endpoints))
 	for sid := range c.endpoints {
@@ -45,7 +51,7 @@ func (c *LLBotIPCClient) reclaimPersistedEndpointsLocked(diceInstance *Dice) boo
 			continue
 		}
 
-		if existing, tracked := c.endpoints[adapter.BotSid]; tracked && adapter.BotSid != "" {
+		if existing, isTracked := c.endpoints[adapter.BotSid]; isTracked && adapter.BotSid != "" {
 			if existing == endpoint {
 				filtered = append(filtered, endpoint)
 			} else {
@@ -175,13 +181,15 @@ func (c *LLBotIPCClient) ensureEndpointForDice(
 	}
 	c.epMu.Unlock()
 
-	if hasPruned && diceInstance.IsAlreadyLoadConfig {
-		diceInstance.Save(false)
-	}
+	saveDiceIfPruned(diceInstance, hasPruned)
 	return endpoint
 }
 
 func (c *LLBotIPCClient) syncBots(bots []LLBotBotSnapshot) {
+	// Serialize bot.sync snapshots so rapid online/offline transitions never interleave out of order.
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
 	diceInstance := c.dm.GetDice()
 	if diceInstance == nil || diceInstance.ImSession == nil {
 		return
@@ -205,9 +213,7 @@ func (c *LLBotIPCClient) syncBots(bots []LLBotBotSnapshot) {
 	}
 	c.epMu.Unlock()
 
-	if hasPruned && diceInstance.IsAlreadyLoadConfig {
-		diceInstance.Save(false)
-	}
+	saveDiceIfPruned(diceInstance, hasPruned)
 }
 
 func (c *LLBotIPCClient) buildStatus() map[string]any {

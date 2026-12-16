@@ -2,14 +2,15 @@ import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer, WebSocket } from 'ws'
+import { LOOPBACK_HOST } from '../utils/constants.js'
 import { isTimingSafeEqual } from '../utils/crypto.js'
 import { formatErrorMessage } from '../utils/error.js'
 
 const JSONRPC_VERSION = '2.0'
-const LOOPBACK_HOST = '127.0.0.1'
 const RPC_WS_PATH = '/rpc'
 const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024
 const DEFAULT_RPC_TIMEOUT_MS = 10_000
+const MIN_RPC_TIMEOUT_MS = 500
 const TOKEN_RANDOM_BYTES = 32
 const WS_CLOSE_NORMAL = 1000
 const WS_CLOSE_REPLACED = 4001
@@ -25,6 +26,7 @@ export const RPC_ERROR_CODE = {
   BOT_NOT_FOUND: -32004,
 } as const
 
+/** Outbound or inbound JSON-RPC 2.0 request frame expecting a response. */
 export interface JsonRpcRequest {
   jsonrpc: '2.0'
   id: string | number
@@ -32,18 +34,21 @@ export interface JsonRpcRequest {
   params?: unknown
 }
 
+/** Fire-and-forget JSON-RPC 2.0 notification frame without an `id`. */
 export interface JsonRpcNotification {
   jsonrpc: '2.0'
   method: string
   params?: unknown
 }
 
+/** Standard JSON-RPC 2.0 error object embedded in failed responses. */
 export interface JsonRpcErrorObject {
   code: number
   message: string
   data?: unknown
 }
 
+/** JSON-RPC 2.0 response frame containing either `result` or `error`. */
 export interface JsonRpcResponse {
   jsonrpc: '2.0'
   id: string | number | null
@@ -65,6 +70,7 @@ export class RpcError extends Error {
   }
 }
 
+/** Handler function registered for an incoming JSON-RPC 2.0 method. */
 export type RpcHandler<P = any, R = any> = (params: P) => R | Promise<R>
 
 interface PendingRequest {
@@ -73,6 +79,7 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>
 }
 
+/** Configuration options for `LoopbackRpcServer`. */
 export interface RpcServerOptions {
   token?: string
   defaultTimeoutMs?: number
@@ -87,11 +94,11 @@ export interface RpcServerOptions {
  */
 export class LoopbackRpcServer {
   readonly token: string
-  private wss: WebSocketServer | null = null
+  private wsServer: WebSocketServer | null = null
   private client: WebSocket | null = null
   private port: number | null = null
   private nextId = 1
-  private readonly defaultTimeoutMs: number
+  private defaultTimeoutMs: number
   private readonly handlers = new Map<string, RpcHandler>()
   private readonly pending = new Map<string | number, PendingRequest>()
   private readonly options: RpcServerOptions
@@ -99,7 +106,7 @@ export class LoopbackRpcServer {
   constructor(options: RpcServerOptions = {}) {
     this.options = options
     this.token = options.token ?? randomBytes(TOKEN_RANDOM_BYTES).toString('hex')
-    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+    this.defaultTimeoutMs = Math.max(MIN_RPC_TIMEOUT_MS, options.defaultTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS)
   }
 
   get address(): string | null {
@@ -114,6 +121,11 @@ export class LoopbackRpcServer {
     return this.client !== null && this.client.readyState === WebSocket.OPEN
   }
 
+  /** Update the default RPC request timeout applied when callers omit `timeoutMs`. */
+  setDefaultTimeoutMs(timeoutMs: number): void {
+    this.defaultTimeoutMs = Math.max(MIN_RPC_TIMEOUT_MS, timeoutMs)
+  }
+
   /** Register a handler for an incoming JSON-RPC method and return a disposer. */
   handle<P = any, R = any>(method: string, handler: RpcHandler<P, R>): () => void {
     this.handlers.set(method, handler as RpcHandler)
@@ -126,11 +138,11 @@ export class LoopbackRpcServer {
 
   /** Bind the loopback WebSocket server on an ephemeral port (idempotent). */
   async start(): Promise<{ port: number; url: string; token: string }> {
-    if (this.wss) {
+    if (this.wsServer) {
       return { port: this.port!, url: this.address!, token: this.token }
     }
 
-    const wss = new WebSocketServer({
+    const wsServer = new WebSocketServer({
       host: LOOPBACK_HOST,
       port: 0,
       path: RPC_WS_PATH,
@@ -142,42 +154,19 @@ export class LoopbackRpcServer {
     })
 
     await new Promise<void>((resolve, reject) => {
-      wss.once('listening', () => resolve())
-      wss.once('error', (err) => reject(err))
+      wsServer.once('listening', () => resolve())
+      wsServer.once('error', (err) => reject(err))
     })
 
-    const addr = wss.address() as AddressInfo
-    this.wss = wss
+    const addr = wsServer.address() as AddressInfo
+    this.wsServer = wsServer
     this.port = addr.port
 
-    wss.on('error', (err) => {
+    wsServer.on('error', (err) => {
       this.options.onError?.(err)
     })
-
-    wss.on('connection', (socket) => {
-      if (this.client && this.client.readyState === WebSocket.OPEN) {
-        this.client.close(WS_CLOSE_REPLACED, 'Replaced by newer core connection')
-      }
-      this.client = socket
-      this.options.onConnect?.()
-
-      socket.on('message', (data) => {
-        void this.onRawMessage(socket, data.toString('utf8'))
-      })
-
-      socket.on('close', (code, reasonBuf) => {
-        const reason = reasonBuf.toString('utf8')
-        // Guard against stale close events from a previously replaced socket clearing active state.
-        if (this.client === socket) {
-          this.client = null
-          this.rejectAllPending(new Error(`IPC connection closed (${code}${reason ? `: ${reason}` : ''})`))
-          this.options.onDisconnect?.(code, reason)
-        }
-      })
-
-      socket.on('error', (err) => {
-        this.options.onError?.(err)
-      })
+    wsServer.on('connection', (socket) => {
+      this.bindClientSocket(socket)
     })
 
     return { port: this.port, url: this.address!, token: this.token }
@@ -248,12 +237,40 @@ export class LoopbackRpcServer {
       }
       this.client = null
     }
-    if (this.wss) {
-      const server = this.wss
-      this.wss = null
+    if (this.wsServer) {
+      const server = this.wsServer
+      this.wsServer = null
       this.port = null
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
+  }
+
+  private bindClientSocket(socket: WebSocket): void {
+    if (this.client && this.client.readyState === WebSocket.OPEN) {
+      this.client.close(WS_CLOSE_REPLACED, 'Replaced by newer core connection')
+    }
+    this.client = socket
+    this.options.onConnect?.()
+
+    socket.on('message', (payload) => {
+      void this.handleRawMessage(socket, payload.toString('utf8'))
+    })
+
+    socket.on('close', (code, reasonBuf) => {
+      const reason = reasonBuf.toString('utf8')
+      // Guard against stale close events from a previously replaced socket clearing active state.
+      if (this.client === socket) {
+        this.client = null
+        this.rejectAllPending(
+          new Error(`IPC connection closed (${code}${reason ? `: ${reason}` : ''})`),
+        )
+        this.options.onDisconnect?.(code, reason)
+      }
+    })
+
+    socket.on('error', (err) => {
+      this.options.onError?.(err)
+    })
   }
 
   private rejectAllPending(err: Error): void {
@@ -264,25 +281,17 @@ export class LoopbackRpcServer {
     }
   }
 
-  private async onRawMessage(socket: WebSocket, rawMessage: string): Promise<void> {
+  private async handleRawMessage(socket: WebSocket, rawMessage: string): Promise<void> {
     let frame: any
     try {
       frame = JSON.parse(rawMessage)
     } catch {
-      this.sendResponse(socket, {
-        jsonrpc: JSONRPC_VERSION,
-        id: null,
-        error: { code: RPC_ERROR_CODE.PARSE_ERROR, message: 'Parse error' },
-      })
+      this.sendError(socket, null, RPC_ERROR_CODE.PARSE_ERROR, 'Parse error')
       return
     }
 
     if (!frame || typeof frame !== 'object' || frame.jsonrpc !== JSONRPC_VERSION) {
-      this.sendResponse(socket, {
-        jsonrpc: JSONRPC_VERSION,
-        id: frame?.id ?? null,
-        error: { code: RPC_ERROR_CODE.INVALID_REQUEST, message: 'Invalid Request' },
-      })
+      this.sendError(socket, frame?.id ?? null, RPC_ERROR_CODE.INVALID_REQUEST, 'Invalid Request')
       return
     }
 
@@ -316,14 +325,7 @@ export class LoopbackRpcServer {
     const hasId = 'id' in frame && frame.id !== undefined
     if (typeof frame.method !== 'string') {
       if (hasId) {
-        this.sendResponse(socket, {
-          jsonrpc: JSONRPC_VERSION,
-          id: frame.id,
-          error: {
-            code: RPC_ERROR_CODE.INVALID_REQUEST,
-            message: 'Invalid Request: missing method',
-          },
-        })
+        this.sendError(socket, frame.id, RPC_ERROR_CODE.INVALID_REQUEST, 'Invalid Request: missing method')
       }
       return
     }
@@ -331,14 +333,7 @@ export class LoopbackRpcServer {
     const handler = this.handlers.get(frame.method)
     if (!handler) {
       if (hasId) {
-        this.sendResponse(socket, {
-          jsonrpc: JSONRPC_VERSION,
-          id: frame.id,
-          error: {
-            code: RPC_ERROR_CODE.METHOD_NOT_FOUND,
-            message: `Method not found: ${frame.method}`,
-          },
-        })
+        this.sendError(socket, frame.id, RPC_ERROR_CODE.METHOD_NOT_FOUND, `Method not found: ${frame.method}`)
       }
       return
     }
@@ -353,18 +348,27 @@ export class LoopbackRpcServer {
         })
       }
     } catch (err) {
-      if (hasId) {
-        const rpcErr =
-          err instanceof RpcError
-            ? { code: err.code, message: err.message, data: err.data }
-            : { code: RPC_ERROR_CODE.INTERNAL_ERROR, message: formatErrorMessage(err) }
-        this.sendResponse(socket, {
-          jsonrpc: JSONRPC_VERSION,
-          id: frame.id,
-          error: rpcErr,
-        })
+      if (!hasId) return
+      if (err instanceof RpcError) {
+        this.sendError(socket, frame.id, err.code, err.message, err.data)
+      } else {
+        this.sendError(socket, frame.id, RPC_ERROR_CODE.INTERNAL_ERROR, formatErrorMessage(err))
       }
     }
+  }
+
+  private sendError(
+    socket: WebSocket,
+    id: string | number | null,
+    code: number,
+    message: string,
+    data?: unknown,
+  ): void {
+    this.sendResponse(socket, {
+      jsonrpc: JSONRPC_VERSION,
+      id,
+      error: data !== undefined ? { code, message, data } : { code, message },
+    })
   }
 
   private sendResponse(socket: WebSocket, response: JsonRpcResponse): void {

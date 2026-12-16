@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { readFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -14,7 +14,7 @@ import {
   isLoopbackUrl,
   resolveChatCompletionsUrl,
 } from '../src/ai/narrator.js'
-import { LuckyGeminiPersonaBridge } from '../src/ai/persona-compat.js'
+import { LuckyGeminiPersonaBridge, expandLuckyGeminiMacros, normalizeLuckyGeminiPreset } from '../src/ai/persona-compat.js'
 import {
   applyNarratedTextToWireElements,
   classifyTriggerCommand,
@@ -858,6 +858,50 @@ describe('LuckySealDice AI narration E2E integration', () => {
       )
     } finally {
       await rm(tmpInstance, { recursive: true, force: true })
+    }
+  })
+
+  it('guards against macro $ replacement patterns, empty separators, chara_card_v3, and corrupt state files', async () => {
+    // 1. `$&` / `$$` inside char/user/group names must be substituted literally
+    const expanded = expandLuckyGeminiMacros('{{char}} 对 {{user}} 在 {{group}} 说', {
+      charName: 'A$&B',
+      userName: 'C$$D',
+      groupName: '$1群',
+    })
+    expect(expanded).toBe('A$&B 对 C$$D 在 $1群 说')
+
+    // 2. Empty separator `""` must be honored instead of falling back to `\n`
+    const composed = composeFinalRollText('1d100=42', '（不错）', 'append', '', false)
+    expect(composed.finalText).toBe('1d100=42（不错）')
+
+    // 3. SillyTavern chara_card_v3 with multi-line mes_example
+    const v3 = normalizeLuckyGeminiPreset(
+      {
+        spec: 'chara_card_v3',
+        data: {
+          name: '星界骰娘',
+          mes_example: '<START>\n{{user}}: 掷骰\n第一行补充\n{{char}}: 好呀\n第二行补充',
+        },
+      },
+      'star-dice',
+    )
+    expect(v3?.persona.name).toBe('星界骰娘')
+    expect(v3?.persona.exampleDialogues).toEqual([
+      { user: '掷骰\n第一行补充', assistant: '好呀\n第二行补充' },
+    ])
+
+    // 4. Corrupt state file enters read-only mode instead of overwriting user data
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'lsd-corrupt-state-'))
+    try {
+      const statePath = path.join(tmpDir, 'ai-narration-state.json')
+      await writeFile(statePath, '{corrupted json', 'utf8')
+      const store = new AiNarrationStateStore()
+      await store.init(tmpDir)
+      expect(store.isReadOnlyMode).toBe(true)
+      await store.setGroupOverride('12345', { isEnabled: true })
+      expect(await readFile(statePath, 'utf8')).toBe('{corrupted json')
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true })
     }
   })
 })

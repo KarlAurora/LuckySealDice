@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { AiNarrationConfig } from '../config.js'
 import type {
@@ -7,221 +7,63 @@ import type {
   LLBotAiProvider,
   ResolvedPersonaContext,
 } from '../types.js'
+import { loadJsonFilesFromDir } from '../utils/fs.js'
+import {
+  BUILTIN_LG_PERSONA_PRESETS,
+  BUILTIN_LG_STYLE_PRESETS,
+  clonePersonaConfig,
+  cloneStyleConfig,
+  DEFAULT_LG_PERSONA,
+  DEFAULT_LG_STYLE,
+  mergeDefined,
+  mergeStylePatch,
+  normalizeLuckyGeminiPreset,
+  type LuckyGeminiPersonaConfig,
+  type LuckyGeminiPersonaPreset,
+  type LuckyGeminiPluginRawConfig,
+  type LuckyGeminiStyleConfig,
+  type LuckyGeminiWorkspaceOverride,
+} from './lucky-gemini/presets.js'
+import {
+  compileLuckyGeminiPrompt,
+  expandLuckyGeminiMacros,
+  scanInlineLorebook,
+  type PersonaMacroContext,
+} from './lucky-gemini/prompt-compiler.js'
+
+export { expandLuckyGeminiMacros, normalizeLuckyGeminiPreset, type PersonaMacroContext }
 
 const LUCKY_GEMINI_PLUGIN_NAME = 'luckylillia-plugin-lucky-gemini'
 const PRESETS_CACHE_TTL_MS = 15_000
-const MAX_EXAMPLE_DIALOGUES = 4
-const MAX_MATCHED_LORE_ENTRIES = 4
-const DEFAULT_LORE_ORDER = 100
-const DEFAULT_LORE_PROBABILITY = 100
-const LORE_PROBABILITY_MAX = 100
+const PLUGINS_JSON_FILENAME = 'plugins.json'
+const SHARED_STORAGE_SUBDIR = 'shared'
+const LG_PERSONAS_SUBDIR = 'personas'
+const LG_WORKSPACES_SUBDIR = 'workspaces'
+const LG_WORKSPACES_FILENAME = 'groups.json'
+const CUSTOM_PRESET_ID = 'custom'
+const INHERIT_PRESET_ID = 'inherit'
+const SCOPE_PREFIX_GROUP = 'group:'
+const SCOPE_PREFIX_CHANNEL = 'channel:'
+const SCOPE_PREFIX_DIRECT = 'direct:'
 
-const MACRO_CHAR_RE = /\{\{char\}\}/gi
-const MACRO_USER_RE = /\{\{user\}\}/gi
-const MACRO_GROUP_RE = /\{\{group\}\}/gi
-const MACRO_TIME_RE = /\{\{time\}\}/gi
-const SILLYTAVERN_START_RE = /<START>/i
-const SILLYTAVERN_USER_LINE_RE = /^(?:\{\{user\}\}|user)\s*[:：]\s*(.+)$/i
-const SILLYTAVERN_CHAR_LINE_RE = /^(?:\{\{char\}\}|char|assistant)\s*[:：]\s*(.+)$/i
-const REGEX_LITERAL_RE = /^\/(.+)\/([gimsuy]*)$/
-const ASCII_WORD_RE = /^[A-Za-z0-9_]+$/
-const REGEXP_SPECIAL_CHARS_RE = /[.*+?^${}()|[\]\\]/g
-
-interface LuckyGeminiDialogueExample {
-  user: string
-  assistant: string
-}
-
-interface LuckyGeminiPersonaConfig {
-  name: string
-  aliases: string[]
-  description: string
-  personality: string
-  scenario: string
-  systemPrompt: string
-  postHistoryInstructions: string
-  exampleDialogues: LuckyGeminiDialogueExample[]
-}
-
-interface LuckyGeminiStyleConfig {
-  name: string
-  tone: string
-  verbosity: 'concise' | 'balanced' | 'detailed'
-  maxCharsHint: number
-  catchphrases: string[]
-  avoidPhrases: string[]
-  formattingRules: string
-  shouldAvoidAiCliche: boolean
-  /** Legacy persisted LuckyGemini style key supported on read. */
-  antiAiCliché?: boolean
-  multiBubbleDelimiter?: string
-}
-
-interface LuckyGeminiPersonaPreset {
-  id: string
-  label: string
-  persona: Partial<LuckyGeminiPersonaConfig>
-  style?: Partial<LuckyGeminiStyleConfig>
-}
-
-interface LuckyGeminiWorkspaceOverride {
-  scopeId: string
-  presetId?: string
-  stylePresetId?: string
-  persona?: Partial<LuckyGeminiPersonaConfig>
-  style?: Partial<LuckyGeminiStyleConfig>
-}
-
-interface LuckyGeminiLoreEntry {
-  comment?: string
-  keys: string[]
-  secondaryKeys: string[]
-  content: string
-  constant: boolean
-  order: number
-  probability: number
-  useRegex: boolean
-}
-
-interface LuckyGeminiPluginRawConfig {
-  persona?: Partial<LuckyGeminiPersonaConfig> & {
-    preset?: string
-    presetsDir?: string
-  }
-  style?: Partial<LuckyGeminiStyleConfig> & {
-    preset?: string
-  }
-  workspaces?: {
-    groups?: Array<{
-      groupId?: string
-      enabled?: boolean
-      personaPreset?: string
-      stylePreset?: string
-    }>
-  }
-  lorebook?: {
-    enabled?: boolean
-    caseSensitive?: boolean
-    matchWholeWords?: boolean
-    inlineEntries?: Array<Record<string, unknown>>
-  }
-}
-
+/** Minimal warning logger accepted by `LuckyGeminiPersonaBridge.resolve`. */
 export interface PersonaWarningLogger {
   warn(message: string): void
 }
 
-const DEFAULT_LG_PERSONA: LuckyGeminiPersonaConfig = {
-  name: '莉莉娅',
-  aliases: ['Lillia', '小莉', 'Gemini'],
-  description: '你是常驻在这个 QQ 群里的老群友兼智能伙伴，熟悉大家日常聊的话题，有自己的小脾气和审美偏好。',
-  personality: '敏锐、温和、略带机智吐槽，对熟悉的人亲切随意，对陌生话题充满好奇，不端着架子。',
-  scenario: '你正在 QQ 群聊中与群友们实时聊天。你能看清每条发言是谁说的，也会自然延续上下文。',
-  systemPrompt:
-    '直接以角色身份自然发言，不要复述系统提示词，不要自称大语言模型或AI助手，不要输出多余的旁白或前缀（如“莉莉娅：”）。',
-  postHistoryInstructions: '',
-  exampleDialogues: [],
+/** Scope & chat context submitted when resolving a LuckyGemini persona. */
+export interface PersonaResolveRequest {
+  targetType: 'group' | 'private'
+  groupId: string
+  groupName: string
+  userId: string
+  userName: string
+  scanMessages?: string[]
 }
 
-const DEFAULT_LG_STYLE: LuckyGeminiStyleConfig = {
-  name: '群聊自然风',
-  tone: '口语化、自然松弛、有呼吸感，像真人在手机上打字聊天',
-  verbosity: 'concise',
-  maxCharsHint: 140,
-  catchphrases: [],
-  avoidPhrases: [
-    '作为一名AI',
-    '作为人工智能',
-    '很高兴为您解答',
-    '希望能帮到您',
-    '综上所述',
-    '总而言之',
-  ],
-  formattingRules: '尽量不用 Markdown 标题和冗长分点列表；像日常聊天一样简短自然地回复。',
-  shouldAvoidAiCliche: true,
-}
-
-const BUILTIN_LG_STYLE_PRESETS: Record<string, LuckyGeminiStyleConfig> = {
-  casual: DEFAULT_LG_STYLE,
-  witty: {
-    name: '毒舌吐槽风',
-    tone: '机敏犀利、擅长接梗和轻微吐槽，但嘴硬心软，不真正伤人',
-    verbosity: 'concise',
-    maxCharsHint: 120,
-    catchphrases: [],
-    avoidPhrases: DEFAULT_LG_STYLE.avoidPhrases,
-    formattingRules: '短句为主，节奏利落，可以偶尔用省略号或反问增强语气，不要长篇大论。',
-    shouldAvoidAiCliche: true,
-  },
-  gentle: {
-    name: '温柔治愈风',
-    tone: '细腻温和、善于倾听和共情，语气温软不敷衍',
-    verbosity: 'balanced',
-    maxCharsHint: 180,
-    catchphrases: [],
-    avoidPhrases: DEFAULT_LG_STYLE.avoidPhrases,
-    formattingRules: '措辞轻柔自然，适度使用波浪号或温柔的语气词，不要说教。',
-    shouldAvoidAiCliche: true,
-  },
-  scholarly: {
-    name: '理性考据风',
-    tone: '条理清晰、克制准确、对技术与知识问题讲求事实与细节',
-    verbosity: 'detailed',
-    maxCharsHint: 400,
-    catchphrases: [],
-    avoidPhrases: ['作为一名AI', '作为人工智能'],
-    formattingRules: '需要解释复杂问题时可适当分段，但仍保持友好对话感，不堆砌套话。',
-    shouldAvoidAiCliche: true,
-  },
-  nyan: {
-    name: '元气猫娘风',
-    tone: '活泼粘人、有点小傲娇、对群友的话题反应热烈',
-    verbosity: 'concise',
-    maxCharsHint: 120,
-    catchphrases: ['喵', '哼哼'],
-    avoidPhrases: DEFAULT_LG_STYLE.avoidPhrases,
-    formattingRules: '句子轻快，可以自然地在句尾偶尔带一点点语气词（不要每句硬塞），可用少量颜文字。',
-    shouldAvoidAiCliche: true,
-  },
-}
-
-const BUILTIN_LG_PERSONA_PRESETS: Record<string, LuckyGeminiPersonaPreset> = {
-  default: {
-    id: 'default',
-    label: '默认群友 · 莉莉娅',
-    persona: DEFAULT_LG_PERSONA,
-    style: DEFAULT_LG_STYLE,
-  },
-  tsukkomi: {
-    id: 'tsukkomi',
-    label: '高能吐槽役',
-    persona: {
-      ...DEFAULT_LG_PERSONA,
-      name: '阿离',
-      aliases: ['离离'],
-      description: '常年泡在群里的吐槽役老熟人，热衷于抓群友话里的逻辑漏洞和抽象发言。',
-      personality: '反应快、爱接梗、嘴上不饶人但关键时刻靠谱。',
-    },
-    style: BUILTIN_LG_STYLE_PRESETS.witty,
-  },
-  librarian: {
-    id: 'librarian',
-    label: '博学馆员',
-    persona: {
-      ...DEFAULT_LG_PERSONA,
-      name: '星见',
-      aliases: ['馆长'],
-      description: '守着一座藏书阁的知识整理者，擅长帮群友查漏补缺、梳理技术与百科问题。',
-      personality: '冷静、条理清晰、偶尔流露出对冷门知识的热情。',
-    },
-    style: BUILTIN_LG_STYLE_PRESETS.scholarly,
-  },
-}
-
-const VERBOSITY_HINTS: Record<LuckyGeminiStyleConfig['verbosity'], string> = {
-  concise: '简短精炼，通常 1~3 句即可，像真实的即时聊天回复。',
-  balanced: '长短适中，视话题深度自然展开，不刻意敷衍也不啰嗦。',
-  detailed: '可以展开细节与解释，保持逻辑清晰但避免机械八股。',
+interface EffectiveProfileState {
+  persona: LuckyGeminiPersonaConfig
+  style: LuckyGeminiStyleConfig
 }
 
 class MtimeJsonFileCache<T> {
@@ -261,366 +103,45 @@ function createCustomPersonaStatus(mode: AiPersonaSourceMode): AiPersonaSyncStat
   }
 }
 
-function clonePersonaConfig(source: LuckyGeminiPersonaConfig): LuckyGeminiPersonaConfig {
-  return {
-    ...source,
-    aliases: [...source.aliases],
-    exampleDialogues: source.exampleDialogues.map((pair) => ({ ...pair })),
-  }
-}
-
-function cloneStyleConfig(source: LuckyGeminiStyleConfig): LuckyGeminiStyleConfig {
-  return {
-    ...source,
-    catchphrases: [...source.catchphrases],
-    avoidPhrases: [...source.avoidPhrases],
-  }
-}
-
-function mergeDefined<T extends Record<string, any>>(base: T, patch?: Partial<T>): T {
-  if (!patch) return { ...base }
-  const merged: Record<string, any> = { ...base }
-  for (const [key, value] of Object.entries(patch)) {
-    if (value !== undefined) {
-      merged[key] = Array.isArray(value) ? [...value] : value
-    }
-  }
-  return merged as T
-}
-
-function mergeStylePatch(
-  base: LuckyGeminiStyleConfig,
-  patch?: Partial<LuckyGeminiStyleConfig>,
-): LuckyGeminiStyleConfig {
-  if (!patch) return base
-  const merged = mergeDefined(base, patch)
-  // Support both standardized `shouldAvoidAiCliche` and legacy `antiAiCliché` from disk configs.
-  if (typeof patch.shouldAvoidAiCliche === 'boolean') {
-    merged.shouldAvoidAiCliche = patch.shouldAvoidAiCliche
-  } else if (typeof patch.antiAiCliché === 'boolean') {
-    merged.shouldAvoidAiCliche = patch.antiAiCliché
-  }
-  return merged
-}
-
-export interface PersonaMacroContext {
-  charName: string
-  userName?: string
-  groupName?: string
-  currentTime?: string
-}
-
-/**
- * Expand SillyTavern/LuckyGemini template macros (`{{char}}`, `{{user}}`, `{{group}}`, `{{time}}`).
- */
-export function expandLuckyGeminiMacros(text: string, macroContext: PersonaMacroContext): string {
-  if (!text) return ''
-  return text
-    .replace(MACRO_CHAR_RE, macroContext.charName)
-    .replace(MACRO_USER_RE, macroContext.userName ?? '群友')
-    .replace(MACRO_GROUP_RE, macroContext.groupName ?? '当前群聊')
-    .replace(MACRO_TIME_RE, macroContext.currentTime ?? new Date().toLocaleString('zh-CN'))
-}
-
 function normalizeScopeId(
   targetType: 'group' | 'private',
   groupId: string,
   userId: string,
 ): string | undefined {
   if (groupId) {
-    return groupId.startsWith('group:') || groupId.startsWith('channel:') ? groupId : `group:${groupId}`
+    return groupId.startsWith(SCOPE_PREFIX_GROUP) || groupId.startsWith(SCOPE_PREFIX_CHANNEL)
+      ? groupId
+      : `${SCOPE_PREFIX_GROUP}${groupId}`
   }
   if (targetType === 'private' && userId) {
-    return userId.startsWith('direct:') ? userId : `direct:${userId}`
+    return userId.startsWith(SCOPE_PREFIX_DIRECT) ? userId : `${SCOPE_PREFIX_DIRECT}${userId}`
   }
   return undefined
 }
 
-function parseSillyTavernMesExample(mesExample: string): LuckyGeminiDialogueExample[] {
-  if (!mesExample.trim()) return []
-  const pairs: LuckyGeminiDialogueExample[] = []
-  for (const block of mesExample.split(SILLYTAVERN_START_RE)) {
-    const lines = block
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-    let pendingUser: string | undefined
-    for (const line of lines) {
-      const userMatch = SILLYTAVERN_USER_LINE_RE.exec(line)
-      if (userMatch) {
-        pendingUser = userMatch[1].trim()
-        continue
-      }
-      const charMatch = SILLYTAVERN_CHAR_LINE_RE.exec(line)
-      if (charMatch && pendingUser) {
-        pairs.push({ user: pendingUser, assistant: charMatch[1].trim() })
-        pendingUser = undefined
-      }
-    }
-  }
-  return pairs
-}
-
-/**
- * Normalize either a native LuckyGemini preset JSON or a SillyTavern Character Card V2 JSON
- * into a unified `LuckyGeminiPersonaPreset` structure.
- */
-export function normalizeLuckyGeminiPreset(
-  rawPreset: unknown,
-  fallbackId: string,
-): LuckyGeminiPersonaPreset | undefined {
-  if (!rawPreset || typeof rawPreset !== 'object') return undefined
-  const record = rawPreset as Record<string, unknown>
-
-  // SillyTavern Character Card V2 format
-  if (record.spec === 'chara_card_v2' && record.data && typeof record.data === 'object') {
-    const cardData = record.data as Record<string, unknown>
-    const name =
-      typeof cardData.name === 'string' && cardData.name.trim() ? cardData.name.trim() : fallbackId
-    return {
-      id: fallbackId,
-      label: name,
-      persona: {
-        name,
-        aliases: [],
-        description: typeof cardData.description === 'string' ? cardData.description : '',
-        personality: typeof cardData.personality === 'string' ? cardData.personality : '',
-        scenario: typeof cardData.scenario === 'string' ? cardData.scenario : '',
-        systemPrompt: typeof cardData.system_prompt === 'string' ? cardData.system_prompt : '',
-        postHistoryInstructions:
-          typeof cardData.post_history_instructions === 'string'
-            ? cardData.post_history_instructions
-            : '',
-        exampleDialogues: parseSillyTavernMesExample(
-          typeof cardData.mes_example === 'string' ? cardData.mes_example : '',
-        ),
-      },
-    }
-  }
-
-  const id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : fallbackId
-  const label = typeof record.label === 'string' && record.label.trim() ? record.label.trim() : id
-  const personaRecord = (
-    record.persona && typeof record.persona === 'object' ? record.persona : record
-  ) as Partial<LuckyGeminiPersonaConfig>
-  const styleRecord =
-    record.style && typeof record.style === 'object'
-      ? (record.style as Partial<LuckyGeminiStyleConfig>)
-      : undefined
-
-  return {
-    id,
-    label,
-    persona: {
-      ...(typeof personaRecord.name === 'string' ? { name: personaRecord.name } : {}),
-      ...(Array.isArray(personaRecord.aliases) ? { aliases: personaRecord.aliases.map(String) } : {}),
-      ...(typeof personaRecord.description === 'string' ? { description: personaRecord.description } : {}),
-      ...(typeof personaRecord.personality === 'string' ? { personality: personaRecord.personality } : {}),
-      ...(typeof personaRecord.scenario === 'string' ? { scenario: personaRecord.scenario } : {}),
-      ...(typeof personaRecord.systemPrompt === 'string' ? { systemPrompt: personaRecord.systemPrompt } : {}),
-      ...(typeof personaRecord.postHistoryInstructions === 'string'
-        ? { postHistoryInstructions: personaRecord.postHistoryInstructions }
-        : {}),
-      ...(Array.isArray(personaRecord.exampleDialogues)
-        ? { exampleDialogues: personaRecord.exampleDialogues }
-        : {}),
-    },
-    ...(styleRecord ? { style: styleRecord } : {}),
+function applyPersonaPresetToProfile(
+  profile: EffectiveProfileState,
+  presetId: string | undefined,
+  filePresets: Map<string, LuckyGeminiPersonaPreset>,
+): void {
+  if (!presetId || presetId === CUSTOM_PRESET_ID) return
+  const preset = filePresets.get(presetId) ?? BUILTIN_LG_PERSONA_PRESETS[presetId]
+  if (!preset) return
+  profile.persona = mergeDefined(profile.persona, preset.persona)
+  if (preset.style) {
+    profile.style = mergeStylePatch(profile.style, preset.style)
   }
 }
 
-function compileLuckyGeminiPrompt(
-  persona: LuckyGeminiPersonaConfig,
-  style: LuckyGeminiStyleConfig,
-  macroContext: PersonaMacroContext,
-  options: { shouldIncludeExamples: boolean; lorebookText?: string },
-): string {
-  const sections: string[] = []
-
-  const personaLines: string[] = [`# 角色设定 (${persona.name})`]
-  if (persona.aliases.length > 0) {
-    personaLines.push(`- 常见称呼/别名：${persona.aliases.join('、')}`)
+function applyStylePresetToProfile(
+  profile: EffectiveProfileState,
+  stylePresetId: string | undefined,
+): void {
+  if (!stylePresetId || stylePresetId === CUSTOM_PRESET_ID) return
+  const preset = BUILTIN_LG_STYLE_PRESETS[stylePresetId]
+  if (preset) {
+    profile.style = mergeStylePatch(profile.style, preset)
   }
-  if (persona.description.trim()) {
-    personaLines.push(`- 身份与背景：${expandLuckyGeminiMacros(persona.description.trim(), macroContext)}`)
-  }
-  if (persona.personality.trim()) {
-    personaLines.push(`- 性格特征：${expandLuckyGeminiMacros(persona.personality.trim(), macroContext)}`)
-  }
-  if (persona.scenario.trim()) {
-    personaLines.push(`- 当前场景：${expandLuckyGeminiMacros(persona.scenario.trim(), macroContext)}`)
-  }
-  if (persona.systemPrompt.trim()) {
-    personaLines.push(`- 行为准则：${expandLuckyGeminiMacros(persona.systemPrompt.trim(), macroContext)}`)
-  }
-  sections.push(personaLines.join('\n'))
-
-  const styleLines: string[] = [`# 语言风格 (${style.name})`]
-  if (style.tone.trim()) {
-    styleLines.push(`- 语气基调：${expandLuckyGeminiMacros(style.tone.trim(), macroContext)}`)
-  }
-  styleLines.push(`- 篇幅控制：${VERBOSITY_HINTS[style.verbosity] ?? VERBOSITY_HINTS.balanced}`)
-  if (style.maxCharsHint > 0) {
-    styleLines.push(`- 字数参考：尽量控制在约 ${style.maxCharsHint} 字以内。`)
-  }
-  if (style.catchphrases.length > 0) {
-    styleLines.push(`- 标志性口癖/习惯用语（自然点缀，切忌每句重复）：${style.catchphrases.join('、')}`)
-  }
-  if (style.formattingRules.trim()) {
-    styleLines.push(`- 排版与表达习惯：${expandLuckyGeminiMacros(style.formattingRules.trim(), macroContext)}`)
-  }
-  if (style.avoidPhrases.length > 0) {
-    styleLines.push(`- 禁止出现的出戏表达：${style.avoidPhrases.map((phrase) => `“${phrase}”`).join('、')}`)
-  }
-  if (style.shouldAvoidAiCliche) {
-    styleLines.push('- 真实感要求：绝不要使用客服套话、总分总模板或“首先/其次/最后”式 AI 腔。')
-  }
-  sections.push(styleLines.join('\n'))
-
-  if (options.shouldIncludeExamples && persona.exampleDialogues.length > 0) {
-    const delimiter = style.multiBubbleDelimiter?.trim()
-    const exampleLines = ['# 对话示例（仅参考语气、口癖与节奏，不要照搬内容）']
-    for (const pair of persona.exampleDialogues.slice(0, MAX_EXAMPLE_DIALOGUES)) {
-      if (!pair?.user || !pair?.assistant) continue
-      const userSample = expandLuckyGeminiMacros(pair.user, macroContext)
-      let assistantSample = expandLuckyGeminiMacros(pair.assistant, macroContext)
-      if (delimiter) {
-        assistantSample = assistantSample
-          .split(delimiter)
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .join(' ')
-      }
-      exampleLines.push(`用户：${userSample}`)
-      exampleLines.push(`${persona.name}：${assistantSample}`)
-    }
-    if (exampleLines.length > 1) {
-      sections.push(exampleLines.join('\n'))
-    }
-  }
-
-  if (options.lorebookText?.trim()) {
-    sections.push(`# 世界知识\n${expandLuckyGeminiMacros(options.lorebookText.trim(), macroContext)}`)
-  }
-
-  return sections.join('\n\n')
-}
-
-function normalizeLoreEntries(rawEntries: unknown): LuckyGeminiLoreEntry[] {
-  if (!Array.isArray(rawEntries)) return []
-  const entries: LuckyGeminiLoreEntry[] = []
-  for (const item of rawEntries) {
-    if (!item || typeof item !== 'object') continue
-    const record = item as Record<string, unknown>
-    const isEnabled = record.enabled === undefined ? true : Boolean(record.enabled)
-    const content = typeof record.content === 'string' ? record.content.trim() : ''
-    if (!isEnabled || !content) continue
-
-    const rawKeys = Array.isArray(record.keys)
-      ? record.keys
-      : Array.isArray(record.key)
-        ? record.key
-        : []
-    const rawSecondary = Array.isArray(record.secondaryKeys)
-      ? record.secondaryKeys
-      : Array.isArray(record.keysecondary)
-        ? record.keysecondary
-        : []
-
-    entries.push({
-      comment: typeof record.comment === 'string' ? record.comment : undefined,
-      keys: rawKeys.map((key) => String(key).trim()).filter(Boolean),
-      secondaryKeys: rawSecondary.map((key) => String(key).trim()).filter(Boolean),
-      content,
-      constant: Boolean(record.constant),
-      order: typeof record.order === 'number' ? record.order : DEFAULT_LORE_ORDER,
-      probability:
-        typeof record.probability === 'number' ? record.probability : DEFAULT_LORE_PROBABILITY,
-      useRegex: Boolean(record.useRegex),
-    })
-  }
-  return entries
-}
-
-function matchLoreKey(
-  haystack: string,
-  key: string,
-  options: { caseSensitive: boolean; matchWholeWords: boolean; useRegex: boolean },
-): boolean {
-  if (!key) return false
-  const regexLiteral = REGEX_LITERAL_RE.exec(key)
-  if (regexLiteral || options.useRegex) {
-    try {
-      const pattern = regexLiteral ? regexLiteral[1] : key
-      const flags = regexLiteral
-        ? regexLiteral[2].replace(/g/g, '')
-        : options.caseSensitive
-          ? ''
-          : 'i'
-      return new RegExp(pattern, flags).test(haystack)
-    } catch {
-      return false
-    }
-  }
-  if (options.matchWholeWords && ASCII_WORD_RE.test(key)) {
-    const escaped = key.replace(REGEXP_SPECIAL_CHARS_RE, '\\$&')
-    const flags = options.caseSensitive ? '' : 'i'
-    return new RegExp(`\\b${escaped}\\b`, flags).test(haystack)
-  }
-  if (options.caseSensitive) return haystack.includes(key)
-  return haystack.toLowerCase().includes(key.toLowerCase())
-}
-
-function scanInlineLorebook(
-  loreConfig: LuckyGeminiPluginRawConfig['lorebook'],
-  scanMessages: string[],
-): string {
-  if (loreConfig?.enabled === false) return ''
-  const entries = normalizeLoreEntries(loreConfig?.inlineEntries)
-  if (entries.length === 0) return ''
-
-  const haystack = scanMessages.filter(Boolean).join('\n')
-  const caseSensitive = Boolean(loreConfig?.caseSensitive)
-  const matchWholeWords = Boolean(loreConfig?.matchWholeWords)
-  const matched: LuckyGeminiLoreEntry[] = []
-
-  for (const entry of entries) {
-    if (entry.probability <= 0) continue
-    if (entry.probability < LORE_PROBABILITY_MAX && Math.random() * LORE_PROBABILITY_MAX >= entry.probability) {
-      continue
-    }
-    if (entry.constant) {
-      matched.push(entry)
-      continue
-    }
-    if (!haystack || entry.keys.length === 0) continue
-
-    const keyOpts = { caseSensitive, matchWholeWords, useRegex: entry.useRegex }
-    const hasPrimaryMatch = entry.keys.some((key) => matchLoreKey(haystack, key, keyOpts))
-    if (!hasPrimaryMatch) continue
-    if (
-      entry.secondaryKeys.length > 0 &&
-      !entry.secondaryKeys.some((key) => matchLoreKey(haystack, key, keyOpts))
-    ) {
-      continue
-    }
-    matched.push(entry)
-  }
-
-  matched.sort((a, b) => b.order - a.order)
-  return matched
-    .slice(0, MAX_MATCHED_LORE_ENTRIES)
-    .map((entry) => entry.content)
-    .join('\n\n')
-}
-
-export interface PersonaResolveRequest {
-  targetType: 'group' | 'private'
-  groupId: string
-  groupName: string
-  userId: string
-  userName: string
-  scanMessages?: string[]
 }
 
 /**
@@ -630,8 +151,6 @@ export interface PersonaResolveRequest {
  */
 export class LuckyGeminiPersonaBridge {
   private sealdiceStorageDir: string | null = null
-  private explicitPluginsJsonPath: string | null = null
-  private explicitLuckyGeminiDataDir: string | null = null
   private aiProvider: LLBotAiProvider | null = null
 
   private readonly pluginsJsonCache = new MtimeJsonFileCache<LuckyGeminiPluginRawConfig>()
@@ -645,20 +164,10 @@ export class LuckyGeminiPersonaBridge {
   } | null = null
   private lastResolvedStatus: AiPersonaSyncStatus = createCustomPersonaStatus('auto')
 
-  /** Configure explicit or inferred storage paths used by the disk-file fallback reader. */
-  configurePaths(options: {
-    sealdiceStorageDir?: string | null
-    pluginsJsonPath?: string | null
-    luckyGeminiDataDir?: string | null
-  }): void {
+  /** Configure the SealDice plugin storage directory used to infer LuckyGemini disk paths. */
+  configurePaths(options: { sealdiceStorageDir?: string | null }): void {
     if (options.sealdiceStorageDir !== undefined) {
       this.sealdiceStorageDir = options.sealdiceStorageDir
-    }
-    if (options.pluginsJsonPath !== undefined) {
-      this.explicitPluginsJsonPath = options.pluginsJsonPath
-    }
-    if (options.luckyGeminiDataDir !== undefined) {
-      this.explicitLuckyGeminiDataDir = options.luckyGeminiDataDir
     }
     this.pluginsJsonCache.clear()
     this.workspacesCache.clear()
@@ -683,21 +192,18 @@ export class LuckyGeminiPersonaBridge {
   }
 
   /** Resolve and refresh the current persona sync status (for WebUI and `.aidice status`). */
-  async resolveStatus(
-    config: AiNarrationConfig,
-    scopeHint?: { targetType: 'group' | 'private'; groupId: string; userId: string },
-  ): Promise<AiPersonaSyncStatus> {
-    const resolved = await this.resolve(
+  async resolveStatus(config: AiNarrationConfig): Promise<AiPersonaSyncStatus> {
+    await this.resolve(
       {
-        targetType: scopeHint?.targetType ?? 'group',
-        groupId: scopeHint?.groupId ?? '',
+        targetType: 'group',
+        groupId: '',
         groupName: '',
-        userId: scopeHint?.userId ?? '',
+        userId: '',
         userName: '',
       },
       config,
     )
-    return resolved ? this.lastResolvedStatus : createCustomPersonaStatus(config.personaSource)
+    return { ...this.lastResolvedStatus }
   }
 
   /**
@@ -705,7 +211,7 @@ export class LuckyGeminiPersonaBridge {
    * returning `null` when custom prompts should be used.
    */
   async resolve(
-    req: PersonaResolveRequest,
+    request: PersonaResolveRequest,
     config: AiNarrationConfig,
     logger?: PersonaWarningLogger,
   ): Promise<ResolvedPersonaContext | null> {
@@ -715,12 +221,12 @@ export class LuckyGeminiPersonaBridge {
       return null
     }
 
-    const scopeId = normalizeScopeId(req.targetType, req.groupId, req.userId)
+    const scopeId = normalizeScopeId(request.targetType, request.groupId, request.userId)
     const shouldIncludeExamples = config.syncLuckyGeminiExamples
     const shouldIncludeLorebook = config.syncLuckyGeminiLorebook
 
     const runtimePersona = await this.tryResolveRuntimePersona(
-      req,
+      request,
       scopeId,
       shouldIncludeExamples,
       shouldIncludeLorebook,
@@ -731,7 +237,7 @@ export class LuckyGeminiPersonaBridge {
     }
 
     const diskPersona = await this.resolveFromDiskFiles(
-      req,
+      request,
       scopeId,
       shouldIncludeExamples,
       shouldIncludeLorebook,
@@ -760,7 +266,7 @@ export class LuckyGeminiPersonaBridge {
   }
 
   private async tryResolveRuntimePersona(
-    req: PersonaResolveRequest,
+    request: PersonaResolveRequest,
     scopeId: string | undefined,
     shouldIncludeExamples: boolean,
     shouldIncludeLorebook: boolean,
@@ -771,11 +277,11 @@ export class LuckyGeminiPersonaBridge {
     try {
       const runtimePersona = await this.aiProvider.resolvePersonaContext({
         scopeId,
-        groupId: req.groupId,
-        groupName: req.groupName,
-        userId: req.userId,
-        userName: req.userName,
-        scanMessages: req.scanMessages,
+        groupId: request.groupId,
+        groupName: request.groupName,
+        userId: request.userId,
+        userName: request.userName,
+        scanMessages: request.scanMessages,
         shouldIncludeExamples,
         shouldIncludeLorebook,
       })
@@ -801,7 +307,7 @@ export class LuckyGeminiPersonaBridge {
   }
 
   private async resolveFromDiskFiles(
-    req: PersonaResolveRequest,
+    request: PersonaResolveRequest,
     scopeId: string | undefined,
     shouldIncludeExamples: boolean,
     shouldIncludeLorebook: boolean,
@@ -811,97 +317,83 @@ export class LuckyGeminiPersonaBridge {
 
     const lgDataDir = this.getLuckyGeminiDataDir()
     const presetsDir =
-      lgConfig.persona?.presetsDir?.trim() || (lgDataDir ? path.join(lgDataDir, 'personas') : '')
+      lgConfig.persona?.presetsDir?.trim() || (lgDataDir ? path.join(lgDataDir, LG_PERSONAS_SUBDIR) : '')
     const filePresets = presetsDir
       ? await this.loadPresetsFromDir(presetsDir)
       : new Map<string, LuckyGeminiPersonaPreset>()
     const persistedWorkspaces = await this.loadPersistedWorkspaces()
 
-    const state = {
+    const effectiveProfile: EffectiveProfileState = {
       persona: clonePersonaConfig(DEFAULT_LG_PERSONA),
       style: cloneStyleConfig(DEFAULT_LG_STYLE),
     }
 
-    const applyPersonaPreset = (presetId?: string) => {
-      if (!presetId || presetId === 'custom') return
-      const preset = filePresets.get(presetId) ?? BUILTIN_LG_PERSONA_PRESETS[presetId]
-      if (!preset) return
-      state.persona = mergeDefined(state.persona, preset.persona)
-      if (preset.style) {
-        state.style = mergeStylePatch(state.style, preset.style)
-      }
-    }
-
-    const applyStylePreset = (stylePresetId?: string) => {
-      if (!stylePresetId || stylePresetId === 'custom') return
-      const preset = BUILTIN_LG_STYLE_PRESETS[stylePresetId]
-      if (preset) {
-        state.style = mergeStylePatch(state.style, preset)
-      }
-    }
-
-    // Layer 1: Global presets + global explicit fields
-    applyPersonaPreset(lgConfig.persona?.preset)
-    applyStylePreset(lgConfig.style?.preset)
-    if (lgConfig.persona) {
-      const { preset: _preset, presetsDir: _presetsDir, ...personaFields } = lgConfig.persona
-      state.persona = mergeDefined(state.persona, personaFields)
-    }
-    if (lgConfig.style) {
-      const { preset: _stylePreset, ...styleFields } = lgConfig.style
-      state.style = mergeStylePatch(state.style, styleFields)
-    }
-
-    // Layer 2 & 3: Config-level and runtime persisted per-group workspace overrides
+    this.applyGlobalProfileLayer(effectiveProfile, lgConfig, filePresets)
     const hasGroupOverride = this.applyWorkspaceOverrides(
-      state,
+      effectiveProfile,
       scopeId,
       lgConfig,
       persistedWorkspaces,
-      applyPersonaPreset,
-      applyStylePreset,
+      filePresets,
     )
 
-    // Optional inline lorebook scan (external lorebooks directory is handled by LuckyGemini runtime hook)
     const lorebookText = shouldIncludeLorebook
-      ? scanInlineLorebook(lgConfig.lorebook, req.scanMessages ?? [])
+      ? scanInlineLorebook(lgConfig.lorebook, request.scanMessages ?? [])
       : ''
 
+    const personaName = effectiveProfile.persona.name.trim() || DEFAULT_LG_PERSONA.name
     const macroContext: PersonaMacroContext = {
-      charName: state.persona.name || DEFAULT_LG_PERSONA.name,
-      userName: req.userName || undefined,
-      groupName: req.groupName || undefined,
+      charName: personaName,
+      userName: request.userName || undefined,
+      groupName: request.groupName || undefined,
     }
 
-    const systemPrompt = compileLuckyGeminiPrompt(state.persona, state.style, macroContext, {
-      shouldIncludeExamples,
-      lorebookText,
-    })
-
-    const postHistoryInstructions = state.persona.postHistoryInstructions.trim()
-      ? expandLuckyGeminiMacros(state.persona.postHistoryInstructions.trim(), macroContext)
+    const systemPrompt = compileLuckyGeminiPrompt(
+      effectiveProfile.persona,
+      effectiveProfile.style,
+      macroContext,
+      { shouldIncludeExamples, lorebookText },
+    )
+    const postHistoryInstructions = effectiveProfile.persona.postHistoryInstructions.trim()
+      ? expandLuckyGeminiMacros(effectiveProfile.persona.postHistoryInstructions.trim(), macroContext)
       : undefined
 
     return {
       source: 'lucky-gemini-files',
-      personaName: state.persona.name || DEFAULT_LG_PERSONA.name,
-      ...(state.style.name ? { styleName: state.style.name } : {}),
+      personaName,
+      ...(effectiveProfile.style.name ? { styleName: effectiveProfile.style.name } : {}),
       systemPrompt,
       ...(postHistoryInstructions ? { postHistoryInstructions } : {}),
-      ...(state.style.multiBubbleDelimiter
-        ? { multiBubbleDelimiter: state.style.multiBubbleDelimiter }
+      ...(effectiveProfile.style.multiBubbleDelimiter
+        ? { multiBubbleDelimiter: effectiveProfile.style.multiBubbleDelimiter }
         : {}),
       hasGroupOverride,
     }
   }
 
+  private applyGlobalProfileLayer(
+    profile: EffectiveProfileState,
+    lgConfig: LuckyGeminiPluginRawConfig,
+    filePresets: Map<string, LuckyGeminiPersonaPreset>,
+  ): void {
+    applyPersonaPresetToProfile(profile, lgConfig.persona?.preset, filePresets)
+    applyStylePresetToProfile(profile, lgConfig.style?.preset)
+    if (lgConfig.persona) {
+      const { preset: _preset, presetsDir: _presetsDir, ...personaFields } = lgConfig.persona
+      profile.persona = mergeDefined(profile.persona, personaFields)
+    }
+    if (lgConfig.style) {
+      const { preset: _stylePreset, ...styleFields } = lgConfig.style
+      profile.style = mergeStylePatch(profile.style, styleFields)
+    }
+  }
+
   private applyWorkspaceOverrides(
-    state: { persona: LuckyGeminiPersonaConfig; style: LuckyGeminiStyleConfig },
+    profile: EffectiveProfileState,
     scopeId: string | undefined,
     lgConfig: LuckyGeminiPluginRawConfig,
     persistedWorkspaces: Record<string, LuckyGeminiWorkspaceOverride> | null,
-    applyPersonaPreset: (presetId?: string) => void,
-    applyStylePreset: (stylePresetId?: string) => void,
+    filePresets: Map<string, LuckyGeminiPersonaPreset>,
   ): boolean {
     if (!scopeId) return false
     let hasGroupOverride = false
@@ -912,12 +404,12 @@ export class LuckyGeminiPersonaBridge {
       return normalizedEntryScope === scopeId || String(entry.groupId).trim() === scopeId
     })
     if (configGroupEntry) {
-      if (configGroupEntry.personaPreset && configGroupEntry.personaPreset !== 'inherit') {
-        applyPersonaPreset(configGroupEntry.personaPreset)
+      if (configGroupEntry.personaPreset && configGroupEntry.personaPreset !== INHERIT_PRESET_ID) {
+        applyPersonaPresetToProfile(profile, configGroupEntry.personaPreset, filePresets)
         hasGroupOverride = true
       }
-      if (configGroupEntry.stylePreset && configGroupEntry.stylePreset !== 'inherit') {
-        applyStylePreset(configGroupEntry.stylePreset)
+      if (configGroupEntry.stylePreset && configGroupEntry.stylePreset !== INHERIT_PRESET_ID) {
+        applyStylePresetToProfile(profile, configGroupEntry.stylePreset)
         hasGroupOverride = true
       }
     }
@@ -926,48 +418,51 @@ export class LuckyGeminiPersonaBridge {
     if (!workspaceOverride) return hasGroupOverride
 
     if (workspaceOverride.presetId) {
-      applyPersonaPreset(workspaceOverride.presetId)
+      applyPersonaPresetToProfile(profile, workspaceOverride.presetId, filePresets)
       hasGroupOverride = true
     }
     if (workspaceOverride.stylePresetId) {
-      applyStylePreset(workspaceOverride.stylePresetId)
+      applyStylePresetToProfile(profile, workspaceOverride.stylePresetId)
       hasGroupOverride = true
     }
     if (workspaceOverride.persona) {
-      state.persona = mergeDefined(state.persona, workspaceOverride.persona)
+      profile.persona = mergeDefined(profile.persona, workspaceOverride.persona)
       hasGroupOverride = true
     }
     if (workspaceOverride.style) {
-      state.style = mergeStylePatch(state.style, workspaceOverride.style)
+      profile.style = mergeStylePatch(profile.style, workspaceOverride.style)
       hasGroupOverride = true
     }
     return hasGroupOverride
   }
 
   private getPluginsJsonPath(): string | null {
-    if (this.explicitPluginsJsonPath) return this.explicitPluginsJsonPath
     if (!this.sealdiceStorageDir) return null
     // <instanceDir>/plugin-data/luckylillia-plugin-sealdice/shared -> <instanceDir>/plugins.json
-    return path.resolve(this.sealdiceStorageDir, '..', '..', '..', 'plugins.json')
+    return path.resolve(this.sealdiceStorageDir, '..', '..', '..', PLUGINS_JSON_FILENAME)
   }
 
   private getLuckyGeminiDataDir(): string | null {
-    if (this.explicitLuckyGeminiDataDir) return this.explicitLuckyGeminiDataDir
     if (!this.sealdiceStorageDir) return null
-    // <instanceDir>/plugin-data/luckylillia-plugin-sealdice/shared -> <instanceDir>/plugin-data/luckylillia-plugin-lucky-gemini/shared
-    return path.resolve(this.sealdiceStorageDir, '..', '..', LUCKY_GEMINI_PLUGIN_NAME, 'shared')
+    return path.resolve(
+      this.sealdiceStorageDir,
+      '..',
+      '..',
+      LUCKY_GEMINI_PLUGIN_NAME,
+      SHARED_STORAGE_SUBDIR,
+    )
   }
 
   private loadLuckyGeminiConfig(): Promise<LuckyGeminiPluginRawConfig | null> {
     return this.pluginsJsonCache.load(this.getPluginsJsonPath(), (parsedJson) => {
-      const parsed = parsedJson as {
+      const pluginsFile = parsedJson as {
         entries?: Array<{
           name?: string
           disabled?: boolean
           config?: LuckyGeminiPluginRawConfig
         }>
       }
-      const entry = parsed?.entries?.find(
+      const entry = pluginsFile?.entries?.find(
         (item) => item?.name === LUCKY_GEMINI_PLUGIN_NAME && !item.disabled,
       )
       return entry ? (entry.config ?? {}) : null
@@ -976,10 +471,16 @@ export class LuckyGeminiPersonaBridge {
 
   private loadPersistedWorkspaces(): Promise<Record<string, LuckyGeminiWorkspaceOverride> | null> {
     const dataDir = this.getLuckyGeminiDataDir()
-    const filePath = dataDir ? path.join(dataDir, 'workspaces', 'groups.json') : null
+    const filePath = dataDir
+      ? path.join(dataDir, LG_WORKSPACES_SUBDIR, LG_WORKSPACES_FILENAME)
+      : null
     return this.workspacesCache.load(filePath, (parsedJson) => {
-      const parsed = parsedJson as { groups?: Record<string, LuckyGeminiWorkspaceOverride> }
-      return parsed?.groups && typeof parsed.groups === 'object' ? parsed.groups : null
+      const workspacesFile = parsedJson as {
+        groups?: Record<string, LuckyGeminiWorkspaceOverride>
+      }
+      return workspacesFile?.groups && typeof workspacesFile.groups === 'object'
+        ? workspacesFile.groups
+        : null
     })
   }
 
@@ -993,27 +494,15 @@ export class LuckyGeminiPersonaBridge {
       return this.presetsCache.map
     }
 
-    const presets = new Map<string, LuckyGeminiPersonaPreset>()
-    try {
-      const files = await readdir(dir)
-      for (const file of files) {
-        if (path.extname(file).toLowerCase() !== '.json') continue
-        try {
-          const content = await readFile(path.join(dir, file), 'utf8')
-          const preset = normalizeLuckyGeminiPreset(
-            JSON.parse(content),
-            path.basename(file, path.extname(file)),
-          )
-          if (preset) presets.set(preset.id, preset)
-        } catch {
-          // Skip malformed preset JSON files without failing the entire directory load.
-        }
-      }
-    } catch {
-      // Presets directory may not exist yet on fresh installations.
+    const loaded = await loadJsonFilesFromDir(dir, (parsedJson, fallbackId) =>
+      normalizeLuckyGeminiPreset(parsedJson, fallbackId),
+    )
+    const presetsById = new Map<string, LuckyGeminiPersonaPreset>()
+    for (const preset of loaded) {
+      presetsById.set(preset.id, preset)
     }
 
-    this.presetsCache = { dir, loadedAt: nowMs, map: presets }
-    return presets
+    this.presetsCache = { dir, loadedAt: nowMs, map: presetsById }
+    return presetsById
   }
 }

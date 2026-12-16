@@ -26,7 +26,6 @@ const (
 	rpcErrInternal       = -32603
 
 	rpcMethodHello        = "llbot.hello"
-	rpcMethodCorePing     = "core.ping"
 	rpcMethodCoreShutdown = "core.shutdown"
 	rpcMethodBotSync      = "bot.sync"
 	rpcMethodEventMessage = "event.message"
@@ -90,6 +89,7 @@ type LLBotIPCClient struct {
 	pending   map[string]chan llbotRPCFrame
 	nextID    atomic.Int64
 
+	syncMu    sync.Mutex
 	epMu      sync.RWMutex
 	endpoints map[string]*EndPointInfo
 	bootTime  time.Time
@@ -139,6 +139,28 @@ func (c *LLBotIPCClient) Run(ctx context.Context) error {
 	}
 }
 
+func (c *LLBotIPCClient) performHelloHandshake() error {
+	var helloResp struct {
+		IsOk bool               `json:"isOk"`
+		Bots []LLBotBotSnapshot `json:"bots"`
+	}
+	helloParams := map[string]any{
+		"protocolVersion": llbotProtocolVersion,
+		"coreVersion":     VERSION.String(),
+		"pid":             os.Getpid(),
+		"webuiAddr":       c.dm.ServeAddress,
+		"capabilities":    llbotCoreCapabilities,
+	}
+	if err := c.Call(rpcMethodHello, helloParams, &helloResp); err != nil {
+		return fmt.Errorf("%s failed: %w", rpcMethodHello, err)
+	}
+	if !helloResp.IsOk {
+		return fmt.Errorf("%s rejected by host", rpcMethodHello)
+	}
+	c.syncBots(helloResp.Bots)
+	return nil
+}
+
 func (c *LLBotIPCClient) connectAndServe(ctx context.Context) error {
 	headers := http.Header{}
 	if c.token != "" {
@@ -174,25 +196,9 @@ func (c *LLBotIPCClient) connectAndServe(ctx context.Context) error {
 		readDone <- c.readLoop(conn)
 	}()
 
-	var helloResp struct {
-		IsOk       bool               `json:"isOk"`
-		InstanceID string             `json:"instanceId"`
-		Bots       []LLBotBotSnapshot `json:"bots"`
+	if err := c.performHelloHandshake(); err != nil {
+		return err
 	}
-	helloParams := map[string]any{
-		"protocolVersion": llbotProtocolVersion,
-		"coreVersion":     VERSION.String(),
-		"pid":             os.Getpid(),
-		"webuiAddr":       c.dm.ServeAddress,
-		"capabilities":    llbotCoreCapabilities,
-	}
-	if err := c.Call(rpcMethodHello, helloParams, &helloResp); err != nil {
-		return fmt.Errorf("%s failed: %w", rpcMethodHello, err)
-	}
-	if !helloResp.IsOk {
-		return fmt.Errorf("%s rejected by host", rpcMethodHello)
-	}
-	c.syncBots(helloResp.Bots)
 
 	select {
 	case <-ctx.Done():

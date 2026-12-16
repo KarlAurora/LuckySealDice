@@ -27,6 +27,8 @@ const (
 	wireTypePoke  = "poke"
 	wireTypeTTS   = "tts"
 
+	wireAtAllTarget = "all"
+
 	// Cap inline image base64 reads so an unexpectedly large stream cannot exhaust sidecar memory.
 	maxInlineImageBytes = 16 * 1024 * 1024
 )
@@ -38,13 +40,12 @@ type LLBotWireElement struct {
 	Text     string `json:"text,omitempty"`
 	ID       string `json:"id,omitempty"`
 	Name     string `json:"name,omitempty"`
-	All      bool   `json:"all,omitempty"`
+	IsAll    bool   `json:"isAll,omitempty"`
 	SenderID string `json:"senderId,omitempty"`
 	URL      string `json:"url,omitempty"`
 	File     string `json:"file,omitempty"`
 	Base64   string `json:"base64,omitempty"`
 	Mime     string `json:"mime,omitempty"`
-	Filename string `json:"filename,omitempty"`
 	Target   string `json:"target,omitempty"`
 }
 
@@ -95,6 +96,26 @@ func llbotExtractRawID(id string) string {
 	return id
 }
 
+func imageElementToWire(element *message.ImageElement) LLBotWireElement {
+	wireElement := LLBotWireElement{Type: wireTypeImage, URL: element.URL}
+	if element.File == nil {
+		return wireElement
+	}
+	if wireElement.URL == "" {
+		wireElement.URL = element.File.URL
+	}
+	wireElement.File = element.File.File
+	wireElement.Mime = element.File.ContentType
+	if wireElement.URL != "" || element.File.Stream == nil {
+		return wireElement
+	}
+	limitedReader := io.LimitReader(element.File.Stream, maxInlineImageBytes)
+	if imageBytes, err := io.ReadAll(limitedReader); err == nil && len(imageBytes) > 0 {
+		wireElement.Base64 = base64.StdEncoding.EncodeToString(imageBytes)
+	}
+	return wireElement
+}
+
 func llbotWireToSealElements(wireElements []LLBotWireElement) []message.IMessageElement {
 	if len(wireElements) == 0 {
 		return nil
@@ -108,8 +129,8 @@ func llbotWireToSealElements(wireElements []LLBotWireElement) []message.IMessage
 			}
 		case wireTypeAt:
 			target := wireElement.ID
-			if wireElement.All {
-				target = "all"
+			if wireElement.IsAll {
+				target = wireAtAllTarget
 			}
 			sealElements = append(sealElements, &message.AtElement{Target: target})
 		case wireTypeQuote:
@@ -160,11 +181,11 @@ func sealElementsToLLBotWire(sealElements []message.IMessageElement) []LLBotWire
 				wireElements = append(wireElements, LLBotWireElement{Type: wireTypeText, Text: element.Content})
 			}
 		case *message.AtElement:
-			isAll := strings.EqualFold(element.Target, "all")
+			isAll := strings.EqualFold(element.Target, wireAtAllTarget)
 			wireElements = append(wireElements, LLBotWireElement{
-				Type: wireTypeAt,
-				ID:   element.Target,
-				All:  isAll,
+				Type:  wireTypeAt,
+				ID:    element.Target,
+				IsAll: isAll,
 			})
 		case *message.ReplyElement:
 			if element.ReplySeq != "" {
@@ -175,21 +196,7 @@ func sealElementsToLLBotWire(sealElements []message.IMessageElement) []LLBotWire
 				})
 			}
 		case *message.ImageElement:
-			wireElement := LLBotWireElement{Type: wireTypeImage, URL: element.URL}
-			if element.File != nil {
-				if wireElement.URL == "" {
-					wireElement.URL = element.File.URL
-				}
-				wireElement.File = element.File.File
-				wireElement.Mime = element.File.ContentType
-				if wireElement.URL == "" && element.File.Stream != nil {
-					limitedReader := io.LimitReader(element.File.Stream, maxInlineImageBytes)
-					if imageBytes, err := io.ReadAll(limitedReader); err == nil && len(imageBytes) > 0 {
-						wireElement.Base64 = base64.StdEncoding.EncodeToString(imageBytes)
-					}
-				}
-			}
-			wireElements = append(wireElements, wireElement)
+			wireElements = append(wireElements, imageElementToWire(element))
 		case *message.RecordElement:
 			wireElement := LLBotWireElement{Type: wireTypeAudio}
 			if element.File != nil {

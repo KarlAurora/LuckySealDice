@@ -22,6 +22,19 @@ const OVERLAY_FILES = [
   ['dice/platform_adapter_llbot_test.go', 'dice/platform_adapter_llbot_test.go'],
 ]
 
+function createSystrayGuardPatch(file) {
+  return {
+    file,
+    isOptional: true,
+    marker: 'llbot-no-systray-tooltip',
+    replace: (content) =>
+      content.replace(
+        /if systrayQuited \{/,
+        `// llbot-no-systray-tooltip\n\t\t\tif systrayQuited || isLLBotEmbeddedMode() {`,
+      ),
+  }
+}
+
 const PATCH_SPECS = [
   {
     file: 'main.go',
@@ -82,26 +95,8 @@ const PATCH_SPECS = [
           `${indent}switch conn.Platform {`,
       ),
   },
-  {
-    file: 'tray_windows.go',
-    optional: true,
-    marker: 'llbot-no-systray-tooltip',
-    replace: (content) =>
-      content.replace(
-        /if systrayQuited \{/,
-        `// llbot-no-systray-tooltip\n\t\t\tif systrayQuited || isLLBotEmbeddedMode() {`,
-      ),
-  },
-  {
-    file: 'tray_darwin.go',
-    optional: true,
-    marker: 'llbot-no-systray-tooltip',
-    replace: (content) =>
-      content.replace(
-        /if systrayQuited \{/,
-        `// llbot-no-systray-tooltip\n\t\t\tif systrayQuited || isLLBotEmbeddedMode() {`,
-      ),
-  },
+  createSystrayGuardPatch('tray_windows.go'),
+  createSystrayGuardPatch('tray_darwin.go'),
   {
     file: 'dice/platform_adapter_qq_helper.go',
     marker: 'llbot-serveqq-guard',
@@ -125,17 +120,17 @@ const PATCH_SPECS = [
           `ep.EndPointInfoBase = val.EndPointInfoBase\n\n` +
           `${indent}// llbot-unmarshal-yaml\n` +
           `${indent}if ep.ProtocolType == "llbot" {\n` +
-          `${indent}\tvar val struct {\n` +
+          `${indent}\tvar decodedAdapter struct {\n` +
           `${indent}\t\tAdapter *PlatformAdapterLLBot \`yaml:"adapter"\`\n` +
           `${indent}\t}\n` +
-          `${indent}\terr = value.Decode(&val)\n` +
+          `${indent}\terr = value.Decode(&decodedAdapter)\n` +
           `${indent}\tif err != nil {\n` +
           `${indent}\t\treturn err\n` +
           `${indent}\t}\n` +
-          `${indent}\tif val.Adapter == nil {\n` +
-          `${indent}\t\tval.Adapter = &PlatformAdapterLLBot{}\n` +
+          `${indent}\tif decodedAdapter.Adapter == nil {\n` +
+          `${indent}\t\tdecodedAdapter.Adapter = &PlatformAdapterLLBot{}\n` +
           `${indent}\t}\n` +
-          `${indent}\tep.Adapter = val.Adapter\n` +
+          `${indent}\tep.Adapter = decodedAdapter.Adapter\n` +
           `${indent}\treturn nil\n` +
           `${indent}}\n\n` +
           `${indent}switch val.Platform {`,
@@ -163,7 +158,7 @@ const PATCH_SPECS = [
   },
   {
     file: 'api/conn.go',
-    optional: true,
+    isOptional: true,
     marker: 'llbot-conn-set',
     replace: (content) =>
       content.replace(
@@ -238,7 +233,7 @@ function patchFileOnce(filePath, marker, replacer) {
 function applySourcePatches(targetDir) {
   for (const spec of PATCH_SPECS) {
     const fullPath = path.join(targetDir, spec.file)
-    if (spec.optional && !existsSync(fullPath)) continue
+    if (spec.isOptional && !existsSync(fullPath)) continue
     patchFileOnce(fullPath, spec.marker, spec.replace)
   }
 }

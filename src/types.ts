@@ -3,7 +3,7 @@
  */
 export type WireElement =
   | { type: 'text'; text: string }
-  | { type: 'at'; id: string; name?: string; all?: boolean }
+  | { type: 'at'; id: string; name?: string; isAll?: boolean }
   | { type: 'quote'; id: string; senderId?: string }
   | { type: 'image'; url?: string; file?: string; base64?: string; mime?: string }
   | { type: 'audio'; url?: string; file?: string }
@@ -12,9 +12,7 @@ export type WireElement =
   | { type: 'poke'; target: string }
   | { type: 'tts'; text: string }
 
-/**
- * Snapshot of a connected LuckyLilliaBot bot synced to SealDice endpoints.
- */
+/** Snapshot of a connected LuckyLilliaBot bot synced to SealDice endpoints. */
 export interface BotSnapshot {
   sid: string
   platform: string
@@ -23,9 +21,7 @@ export interface BotSnapshot {
   isOnline: boolean
 }
 
-/**
- * Handshake parameters sent by sealdice-core in `llbot.hello`.
- */
+/** Handshake parameters sent by sealdice-core in `llbot.hello`. */
 export interface CoreHelloParams {
   protocolVersion: string
   coreVersion: string
@@ -34,18 +30,13 @@ export interface CoreHelloParams {
   capabilities: string[]
 }
 
-/**
- * Handshake acknowledgement returned to sealdice-core in `llbot.hello`.
- */
+/** Handshake acknowledgement returned to sealdice-core in `llbot.hello`. */
 export interface CoreHelloResult {
   isOk: boolean
-  instanceId: string
   bots: BotSnapshot[]
 }
 
-/**
- * Inbound chat message forwarded from LuckyLilliaBot to sealdice-core (`event.message`).
- */
+/** Inbound chat message forwarded from LuckyLilliaBot to sealdice-core (`event.message`). */
 export interface InboundMessageParams {
   botSid: string
   platform: string
@@ -69,47 +60,33 @@ export interface InboundMessageParams {
   referrerKey?: string
 }
 
-/**
- * Verdict returned by sealdice-core after executing `event.message`.
- */
+/** Verdict returned by sealdice-core after executing `event.message`. */
 export interface InboundMessageResult {
   isHandled: boolean
   replyCount: number
-  commandMatched?: string
 }
 
-/**
- * Inbound non-message platform notice forwarded to sealdice-core (`event.notice`).
- */
+/** Inbound non-message platform notice forwarded to sealdice-core (`event.notice`). */
 export interface InboundNoticeParams {
   botSid: string
   type: string
   groupId?: string
-  guildId?: string
-  channelId?: string
   userId?: string
   operatorId?: string
-  messageId?: string
   timestamp: number
-  extra?: Record<string, unknown>
 }
 
-/**
- * Structured dice command metadata attached by SealDice to outbound replies.
- */
+/** Structured dice command metadata attached by SealDice to outbound replies. */
 export interface SealDiceCommandInfo {
   cmd?: string
   rule?: string
   pcName?: string
-  cocRule?: number
   isHidden?: boolean
   items?: Array<Record<string, unknown>>
   [key: string]: unknown
 }
 
-/**
- * Outbound action metadata forwarded alongside `action.sendMessage`.
- */
+/** Outbound action metadata forwarded alongside `action.sendMessage`. */
 export interface SealDiceActionMeta {
   commandInfo?: SealDiceCommandInfo
   commandHideFlag?: string
@@ -118,6 +95,7 @@ export interface SealDiceActionMeta {
   groupName?: string
 }
 
+/** Parameters for the `action.sendMessage` Core -> Host RPC action. */
 export interface SendMessageActionParams {
   botSid: string
   targetType: 'group' | 'private'
@@ -130,6 +108,7 @@ export interface SendMessageActionParams {
   meta?: SealDiceActionMeta
 }
 
+/** Parameters for the `action.sendForward` Core -> Host RPC action. */
 export interface SendForwardActionParams {
   botSid: string
   targetType: 'group' | 'private'
@@ -142,6 +121,7 @@ export interface SendForwardActionParams {
   referrerKey?: string
 }
 
+/** Parameters for the `action.sendFile` Core -> Host RPC action. */
 export interface SendFileActionParams {
   botSid: string
   targetType: 'group' | 'private'
@@ -151,6 +131,7 @@ export interface SendFileActionParams {
   referrerKey?: string
 }
 
+/** Parameters for the `action.setGroupCard` Core -> Host RPC action. */
 export interface SetGroupCardActionParams {
   botSid: string
   groupId: string
@@ -158,11 +139,13 @@ export interface SetGroupCardActionParams {
   cardName: string
 }
 
+/** Parameters for group-scoped Core -> Host RPC actions (`quitGroup`, `getGroupInfo`). */
 export interface GroupActionParams {
   botSid: string
   groupId: string
 }
 
+/** Parameters for the `action.memberBan` Core -> Host RPC action. */
 export interface MemberBanActionParams {
   botSid: string
   groupId: string
@@ -170,18 +153,21 @@ export interface MemberBanActionParams {
   durationSec: number
 }
 
+/** Parameters for the `action.memberKick` Core -> Host RPC action. */
 export interface MemberKickActionParams {
   botSid: string
   groupId: string
   userId: string
 }
 
+/** Parameters for the `action.recallMessage` Core -> Host RPC action. */
 export interface RecallMessageActionParams {
   botSid: string
   channelId: string
   messageId: string
 }
 
+/** Parameters for the `action.editMessage` Core -> Host RPC action. */
 export interface EditMessageActionParams {
   botSid: string
   channelId: string
@@ -189,11 +175,13 @@ export interface EditMessageActionParams {
   text: string
 }
 
+/** Group metadata returned by `action.getGroupInfo`. */
 export interface GroupInfoResult {
   groupId: string
   groupName: string
 }
 
+/** Live status of one synced LLBot endpoint inside sealdice-core. */
 export interface SealDiceEndpointStatus {
   id: string
   botSid: string
@@ -205,6 +193,7 @@ export interface SealDiceEndpointStatus {
   cmdExecutedNum: number
 }
 
+/** Live sidecar core status returned by `dice.status`. */
 export interface SealDiceCoreStatus {
   isReady: boolean
   coreVersion: string
@@ -213,10 +202,12 @@ export interface SealDiceCoreStatus {
   endpoints: SealDiceEndpointStatus[]
 }
 
+/** Input payload for direct dicescript evaluation via `dice.roll`. */
 export interface SealDiceRollParams {
   expr: string
 }
 
+/** Result returned by direct dicescript evaluation via `dice.roll`. */
 export interface SealDiceRollResult {
   isOk: boolean
   result: string
@@ -225,6 +216,7 @@ export interface SealDiceRollResult {
   error?: string
 }
 
+/** Input payload for headless command execution via `dice.execute`. */
 export interface SealDiceExecuteParams {
   groupId?: string
   userId: string
@@ -232,11 +224,13 @@ export interface SealDiceExecuteParams {
   message: string
 }
 
+/** Captured replies returned by headless command execution via `dice.execute`. */
 export interface SealDiceExecuteResult {
   isHandled: boolean
   replies: string[]
 }
 
+/** Managed lifecycle state of the embedded `sealdice-core` process. */
 export type SidecarState =
   | 'stopped'
   | 'resolving-binary'
@@ -245,6 +239,7 @@ export type SidecarState =
   | 'restarting'
   | 'error'
 
+/** Snapshot of host-side sidecar runtime state surfaced to WebUI and callers. */
 export interface SealDiceRuntimeSnapshot {
   state: SidecarState
   pid: number | null
@@ -260,20 +255,22 @@ export interface SealDiceRuntimeSnapshot {
   restartCount: number
 }
 
+/** AI roll narration output mode (`append` keeps raw roll line; `rewrite` merges it). */
 export type AiNarrationMode = 'append' | 'rewrite'
 
+/** Preferred AI backend source (`auto` tries `ctx.ai` first then built-in OpenAI HTTP). */
 export type AiNarrationProviderSource = 'auto' | 'llbot-ai' | 'openai'
 
+/** Preferred persona prompt source for AI roll narration. */
 export type AiPersonaSourceMode = 'auto' | 'lucky-gemini' | 'custom'
 
+/** Selected service + model pair from LLBot's `.role('ai-model')` picker. */
 export interface AiModelSelection {
   ai: string
   model: string
 }
 
-/**
- * Shared cross-plugin options contract for `ctx.ai.resolvePersonaContext`.
- */
+/** Shared cross-plugin options contract for `ctx.ai.resolvePersonaContext`. */
 export interface LLBotAiPersonaResolveOptions {
   scopeId?: string
   groupId?: string
@@ -285,9 +282,7 @@ export interface LLBotAiPersonaResolveOptions {
   shouldIncludeLorebook?: boolean
 }
 
-/**
- * Shared cross-plugin persona resolution result returned by LuckyGemini or disk fallback.
- */
+/** Shared cross-plugin persona resolution result returned by LuckyGemini or disk fallback. */
 export interface ResolvedPersonaContext {
   source: 'lucky-gemini-runtime' | 'lucky-gemini-files' | 'custom'
   personaName: string
@@ -309,11 +304,13 @@ export interface LLBotAiInfo {
   proxy?: boolean
 }
 
+/** Chat message entry accepted by LLBot `ctx.ai.chat`. */
 export interface LLBotAiChatMessage {
   role: 'system' | 'user' | 'assistant'
   content: string
 }
 
+/** Optional invocation settings passed to LLBot `ctx.ai.chat`. */
 export interface LLBotAiChatOptions {
   ai?: string
   model?: string
@@ -323,6 +320,7 @@ export interface LLBotAiChatOptions {
   signal?: AbortSignal
 }
 
+/** Structured completion result returned by LLBot `ctx.ai.chat`. */
 export interface LLBotAiChatResult {
   text: string
   ai: string
@@ -331,6 +329,7 @@ export interface LLBotAiChatResult {
   reasoning?: string
 }
 
+/** Structural interface for an attached LLBot `ctx.ai` provider service. */
 export interface LLBotAiProvider {
   list(): LLBotAiInfo[]
   get(name?: string): LLBotAiInfo | undefined
@@ -346,8 +345,10 @@ export interface LLBotAiProvider {
     | undefined
 }
 
+/** Semantic category of a SealDice roll/check trigger command. */
 export type RollCommandKind = 'roll' | 'check' | 'san' | 'growth' | 'madness' | 'other'
 
+/** Single buffered chat message kept for RP narration context. */
 export interface ChatContextEntry {
   userId: string
   nickname: string
@@ -355,6 +356,7 @@ export interface ChatContextEntry {
   timestamp: number
 }
 
+/** Full context passed to external narrators and built-in LLM prompts for one roll reply. */
 export interface RollNarrationContext {
   botSid: string
   platform: string
@@ -376,11 +378,12 @@ export interface RollNarrationContext {
   resolvedPersona?: ResolvedPersonaContext
 }
 
+/** Structured reply returned by an external `registerRollNarrator` callback. */
 export interface RollNarrationResult {
   text: string
-  replaceFull?: boolean
 }
 
+/** External plugin hook signature accepted by `ctx.sealdice.registerRollNarrator`. */
 export type RollNarratorHandler = (
   ctx: RollNarrationContext,
 ) =>
@@ -390,9 +393,7 @@ export type RollNarratorHandler = (
   | null
   | undefined
 
-/**
- * Per-group AI narration override persisted in `ai-narration-state.json`.
- */
+/** Per-group AI narration override persisted in `ai-narration-state.json`. */
 export interface GroupAiNarrationOverride {
   isEnabled?: boolean
   mode?: AiNarrationMode
@@ -400,6 +401,7 @@ export interface GroupAiNarrationOverride {
   updatedAt: number
 }
 
+/** Summary of active LuckyGemini persona sync status surfaced in WebUI and `.aidice status`. */
 export interface AiPersonaSyncStatus {
   mode: AiPersonaSourceMode
   activeSource: 'lucky-gemini-runtime' | 'lucky-gemini-files' | 'custom'
@@ -407,10 +409,12 @@ export interface AiPersonaSyncStatus {
   styleName: string | null
 }
 
+/** Runtime status snapshot of the AI roll narration subsystem. */
 export interface AiNarrationRuntimeStatus {
   isEnabled: boolean
   mode: AiNarrationMode
   providerSource: AiNarrationProviderSource
+  activeBackendLabel: string
   persona: AiPersonaSyncStatus
   hasCustomNarrator: boolean
   customNarratorName: string | null
@@ -424,6 +428,7 @@ export interface AiNarrationRuntimeStatus {
   groupOverrides: Record<string, GroupAiNarrationOverride>
 }
 
+/** Synthetic roll preview payload submitted by the WebUI preview panel. */
 export interface RollNarrationPreviewInput {
   triggerCommand?: string
   originalText: string
@@ -436,9 +441,7 @@ export interface RollNarrationPreviewInput {
   recentMessages?: ChatContextEntry[]
 }
 
-/**
- * Unified outcome returned by both live roll narration and WebUI narration preview.
- */
+/** Unified outcome returned by both live roll narration and WebUI narration preview. */
 export interface NarrationOutcome {
   finalText: string
   aiText: string | null
@@ -449,6 +452,3 @@ export interface NarrationOutcome {
   hasPreservedGuardTriggered: boolean
   fallbackReason?: string
 }
-
-/** Alias retained for external type consumers of `previewRollNarration`. */
-export type RollNarrationPreviewOutput = NarrationOutcome

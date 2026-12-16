@@ -1,15 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import { createServer } from 'node:net'
-import { createInterface } from 'node:readline'
+import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { Config } from '../config.js'
 import type { LoopbackRpcServer } from '../protocol/rpc-server.js'
 import type { CoreHelloParams, SealDiceRuntimeSnapshot, SidecarState } from '../types.js'
+import { LOOPBACK_HOST } from '../utils/constants.js'
 import { formatErrorMessage } from '../utils/error.js'
 import { BinaryManager } from './binary-manager.js'
 
-const LOOPBACK_HOST = '127.0.0.1'
 const MAX_LOG_LINES = 200
 const RPC_SHUTDOWN_TIMEOUT_MS = 3_000
 const FORCE_KILL_TIMEOUT_MS = 4_000
@@ -41,6 +41,8 @@ export class SealDiceProcessManager {
   private child: ChildProcess | null = null
   private state: SidecarState = 'stopped'
   private isStopping = false
+  private lifecycleEpoch = 0
+  private startPromise: Promise<void> | null = null
   private restartCount = 0
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private binaryPath: string | null = null
@@ -51,16 +53,14 @@ export class SealDiceProcessManager {
   private lastError: string | null = null
   private startedAt: number | null = null
   private readonly logBuffer: string[] = []
-  private readonly getConfig: () => Config
   private readonly binaryManager: BinaryManager
 
   constructor(
     private readonly ctx: Context,
-    configOrGetter: Config | (() => Config),
+    private readonly getConfig: () => Config,
     private readonly rpc: LoopbackRpcServer,
   ) {
-    this.getConfig = typeof configOrGetter === 'function' ? configOrGetter : () => configOrGetter
-    this.binaryManager = new BinaryManager(ctx, this.getConfig)
+    this.binaryManager = new BinaryManager(ctx, getConfig)
   }
 
   get currentWebuiAddr(): string | null {
@@ -102,10 +102,70 @@ export class SealDiceProcessManager {
   }
 
   /** Resolve the sidecar binary and spawn `sealdice-core` in embedded IPC mode. */
-  async start(): Promise<void> {
-    if (this.child || this.state === 'starting' || this.state === 'resolving-binary') {
+  start(): Promise<void> {
+    if (this.startPromise) {
+      return this.startPromise
+    }
+    if (this.child) {
+      return Promise.resolve()
+    }
+
+    const epoch = ++this.lifecycleEpoch
+    const pendingStart = this.startInternal(epoch).finally(() => {
+      if (this.startPromise === pendingStart) {
+        this.startPromise = null
+      }
+    })
+    this.startPromise = pendingStart
+    return pendingStart
+  }
+
+  /** Gracefully stop the sidecar via RPC shutdown & stdin EOF, falling back to SIGKILL. */
+  async stop(reason = 'plugin-dispose'): Promise<void> {
+    this.isStopping = true
+    this.lifecycleEpoch += 1
+    this.clearRestartTimer()
+
+    if (this.startPromise) {
+      await this.startPromise.catch(() => {})
+    }
+
+    const child = this.child
+    if (!child) {
+      this.state = 'stopped'
       return
     }
+
+    const log = this.ctx.logger('sealdice:proc')
+    let wasRpcShutdownAcked = false
+    if (this.rpc.isConnected) {
+      try {
+        await this.rpc.call('core.shutdown', { reason }, RPC_SHUTDOWN_TIMEOUT_MS)
+        wasRpcShutdownAcked = true
+      } catch {
+        // Fallback to stdin EOF / signal termination below.
+      }
+    }
+
+    await this.waitForChildExit(child, log, wasRpcShutdownAcked)
+    if (this.child === child) {
+      this.child = null
+    }
+    this.state = 'stopped'
+  }
+
+  /** Stop the sidecar, reset restart backoff counter, and start it again. */
+  async restart(): Promise<void> {
+    await this.stop('manual-restart')
+    this.restartCount = 0
+    await this.start()
+  }
+
+  private isStartSuperseded(epoch: number): boolean {
+    return this.isStopping || epoch !== this.lifecycleEpoch
+  }
+
+  private async startInternal(epoch: number): Promise<void> {
     this.isStopping = false
     this.clearRestartTimer()
     this.lastError = null
@@ -115,7 +175,7 @@ export class SealDiceProcessManager {
     try {
       this.state = 'resolving-binary'
       const resolved = await this.binaryManager.resolve()
-      if (this.isStopping) {
+      if (this.isStartSuperseded(epoch)) {
         this.state = 'stopped'
         return
       }
@@ -126,9 +186,8 @@ export class SealDiceProcessManager {
 
       const ipcInfo = await this.rpc.start()
       const config = this.getConfig()
-      const webuiPort =
-        config.webuiPort > 0 ? config.webuiPort : await allocateLoopbackPort()
-      if (this.isStopping) {
+      const webuiPort = config.webuiPort > 0 ? config.webuiPort : await allocateLoopbackPort()
+      if (this.isStartSuperseded(epoch)) {
         this.state = 'stopped'
         return
       }
@@ -137,7 +196,9 @@ export class SealDiceProcessManager {
       const args = this.buildSpawnArgs(config, this.webuiAddr, ipcInfo.url)
       this.state = 'starting'
       this.startedAt = Date.now()
-      log.info(`Spawning sealdice-core (${resolved.source}): ${this.binaryPath} (cwd=${this.dataDir})`)
+      log.info(
+        `Spawning sealdice-core (${resolved.source}): ${this.binaryPath} (cwd=${this.dataDir})`,
+      )
 
       const child = spawn(this.binaryPath, args, {
         cwd: this.dataDir,
@@ -147,7 +208,6 @@ export class SealDiceProcessManager {
         env: {
           ...process.env,
           LLBOT_IPC_TOKEN: ipcInfo.token,
-          LLBOT_PARENT_PID: String(process.pid),
           LLBOT_EMBEDDED: '1',
         },
       })
@@ -156,43 +216,15 @@ export class SealDiceProcessManager {
       this.attachOutputStreams(child)
       this.bindChildLifecycle(child, log)
     } catch (err) {
+      if (this.isStartSuperseded(epoch)) {
+        this.state = 'stopped'
+        return
+      }
       this.lastError = formatErrorMessage(err)
       this.state = 'error'
       log.error(`Unable to start sealdice-core: ${this.lastError}`)
       throw err
     }
-  }
-
-  /** Gracefully stop the sidecar via RPC shutdown, falling back to SIGTERM and SIGKILL. */
-  async stop(reason = 'plugin-dispose'): Promise<void> {
-    this.isStopping = true
-    this.clearRestartTimer()
-
-    const child = this.child
-    if (!child) {
-      this.state = 'stopped'
-      return
-    }
-
-    const log = this.ctx.logger('sealdice:proc')
-    if (this.rpc.isConnected) {
-      try {
-        await this.rpc.call('core.shutdown', { reason }, RPC_SHUTDOWN_TIMEOUT_MS)
-      } catch {
-        // Fallback to signal termination below.
-      }
-    }
-
-    await this.waitForChildExit(child, log)
-    this.child = null
-    this.state = 'stopped'
-  }
-
-  /** Stop the sidecar, reset restart backoff counter, and start it again. */
-  async restart(): Promise<void> {
-    await this.stop('manual-restart')
-    this.restartCount = 0
-    await this.start()
   }
 
   private buildSpawnArgs(config: Config, webuiAddr: string, ipcUrl: string): string[] {
@@ -234,7 +266,11 @@ export class SealDiceProcessManager {
     })
   }
 
-  private waitForChildExit(child: ChildProcess, log: ReturnType<Context['logger']>): Promise<void> {
+  private waitForChildExit(
+    child: ChildProcess,
+    log: ReturnType<Context['logger']>,
+    wasRpcShutdownAcked: boolean,
+  ): Promise<void> {
     return new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.killed) {
         resolve()
@@ -258,8 +294,12 @@ export class SealDiceProcessManager {
       })
 
       try {
+        // Closing stdin triggers the Go sidecar's EOF shutdown watcher on all platforms
+        // without resorting to Windows' hard-kill TerminateProcess via SIGTERM.
         child.stdin?.end()
-        child.kill('SIGTERM')
+        if (process.platform !== 'win32' && !wasRpcShutdownAcked) {
+          child.kill('SIGTERM')
+        }
       } catch {
         clearTimeout(forceTimer)
         resolve()
@@ -280,7 +320,10 @@ export class SealDiceProcessManager {
     }
 
     this.restartCount += 1
-    const delayMs = Math.min(RESTART_MAX_DELAY_MS, RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1))
+    const delayMs = Math.min(
+      RESTART_MAX_DELAY_MS,
+      RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1),
+    )
     this.state = 'restarting'
     this.ctx
       .logger('sealdice:proc')
@@ -290,7 +333,7 @@ export class SealDiceProcessManager {
       this.restartTimer = null
       if (!this.isStopping) {
         void this.start().catch(() => {
-          // Error state is already recorded inside start().
+          // Error state is already recorded inside startInternal().
         })
       }
     }, delayMs)
@@ -306,6 +349,8 @@ export class SealDiceProcessManager {
 
   private attachOutputStreams(child: ChildProcess): void {
     const coreLog = this.ctx.logger('sealdice:core')
+    const readers: ReadlineInterface[] = []
+
     const pushLine = (level: 'info' | 'warn', line: string) => {
       const trimmed = line.trimEnd()
       if (!trimmed) return
@@ -321,10 +366,20 @@ export class SealDiceProcessManager {
     if (child.stdout) {
       const stdoutReader = createInterface({ input: child.stdout })
       stdoutReader.on('line', (line) => pushLine('info', line))
+      readers.push(stdoutReader)
     }
     if (child.stderr) {
       const stderrReader = createInterface({ input: child.stderr })
       stderrReader.on('line', (line) => pushLine('warn', line))
+      readers.push(stderrReader)
+    }
+
+    if (readers.length > 0) {
+      child.once('close', () => {
+        for (const reader of readers) {
+          reader.close()
+        }
+      })
     }
   }
 }

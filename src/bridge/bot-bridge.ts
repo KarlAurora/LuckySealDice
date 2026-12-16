@@ -14,26 +14,31 @@ import type {
   InboundMessageResult,
   InboundNoticeParams,
 } from '../types.js'
+import { MS_PER_SECOND } from '../utils/constants.js'
 import { formatErrorMessage } from '../utils/error.js'
-import { resolveGroupRole, resolveSessionTarget } from './session-utils.js'
+import {
+  resolveGroupName,
+  resolveGroupRole,
+  resolveInboundTargetId,
+  resolveSenderNickname,
+  resolveSessionTarget,
+} from './session-utils.js'
 
-const MS_PER_SECOND = 1_000
 const RPC_METHOD_BOT_SYNC = 'bot.sync'
 const RPC_METHOD_EVENT_MESSAGE = 'event.message'
 const RPC_METHOD_EVENT_NOTICE = 'event.notice'
 // Only command-like messages should overwrite `triggerByTarget` so ordinary group chat arriving
 // while SealDice prepares an async reply does not clobber the pending roll trigger.
-const COMMAND_LIKE_MESSAGE_RE = /^\s*(?:\[CQ:[^\]]+\]\s*)*[.。．/]/
+const COMMAND_LIKE_MESSAGE_REGEX = /^\s*(?:\[CQ:[^\]]+\]\s*)*[.。．/]/
 
+/** AI narration collaborators attached to the bot message bridge. */
 export interface BotBridgeAiOptions {
   contextStore: ChatContextStore
   stateStore: AiNarrationStateStore
   engine: RollNarrationEngine
 }
 
-/**
- * Capture a lightweight serializable snapshot of an LLBot `Bot` for SealDice endpoint sync.
- */
+/** Captures a lightweight serializable snapshot of an LLBot `Bot` for SealDice endpoint sync. */
 export function snapshotBot(bot: Bot): BotSnapshot {
   return {
     sid: bot.sid,
@@ -44,9 +49,7 @@ export function snapshotBot(bot: Bot): BotSnapshot {
   }
 }
 
-/**
- * Collect snapshots of all bots currently registered on `ctx.bots`.
- */
+/** Collects snapshots of all bots currently registered on `ctx.bots`. */
 export function collectBotSnapshots(ctx: Context): BotSnapshot[] {
   const snapshots: BotSnapshot[] = []
   for (const bot of ctx.bots) {
@@ -55,9 +58,7 @@ export function collectBotSnapshots(ctx: Context): BotSnapshot[] {
   return snapshots
 }
 
-/**
- * Convert an incoming LLBot Satori `Session` into the `event.message` IPC payload.
- */
+/** Converts an incoming LLBot Satori `Session` into the `event.message` IPC payload. */
 export function sessionToInboundMessage(
   session: Session,
   referrerKey?: string,
@@ -75,15 +76,10 @@ export function sessionToInboundMessage(
     groupId,
     guildId: session.guildId ?? '',
     channelId: session.channelId ?? '',
-    groupName: session.event.guild?.name ?? session.event.channel?.name ?? '',
+    groupName: resolveGroupName(session),
     sender: {
       userId: session.userId ?? '',
-      nickname:
-        session.event.member?.nick ||
-        session.event.user?.nick ||
-        session.event.user?.name ||
-        session.userId ||
-        '',
+      nickname: resolveSenderNickname(session),
       groupRole: resolveGroupRole(session),
       isRobot: Boolean(session.event.user?.is_bot),
     },
@@ -96,23 +92,67 @@ export function sessionToInboundMessage(
 }
 
 function isCommandLikeMessage(params: InboundMessageParams): boolean {
-  return COMMAND_LIKE_MESSAGE_RE.test(params.strippedText || params.rawText)
+  return COMMAND_LIKE_MESSAGE_REGEX.test(params.strippedText || params.rawText)
+}
+
+async function forwardMessageToSealDice(
+  session: Session,
+  config: Config,
+  rpc: LoopbackRpcServer,
+  referrers: ReferrerStore,
+  narrationDeps: BotBridgeAiOptions | undefined,
+  log: ReturnType<Context['logger']>,
+): Promise<boolean> {
+  const referrerKey = referrers.save(session.bot.sid, session.event.referrer)
+  const inboundParams = sessionToInboundMessage(session, referrerKey)
+
+  if (narrationDeps && isCommandLikeMessage(inboundParams)) {
+    narrationDeps.contextStore.recordInboundTrigger(inboundParams, config.aiNarration.contextMessages)
+  }
+
+  try {
+    const verdict = await rpc.call<InboundMessageResult>(
+      RPC_METHOD_EVENT_MESSAGE,
+      inboundParams,
+      config.messageTimeoutMs,
+    )
+    if (verdict?.isHandled) {
+      return config.consumeMatchedMessages
+    }
+    if (narrationDeps && config.aiNarration.contextMessages > 0 && !inboundParams.sender.isRobot) {
+      narrationDeps.contextStore.recordChatMessage(
+        inboundParams.botSid,
+        inboundParams.messageType,
+        resolveInboundTargetId(inboundParams),
+        {
+          userId: inboundParams.sender.userId,
+          nickname: inboundParams.sender.nickname,
+          text: inboundParams.strippedText || inboundParams.rawText,
+          timestamp: inboundParams.timestamp,
+        },
+      )
+    }
+  } catch (err) {
+    log.warn(
+      `event.message IPC failed, falling through to next middleware: ${formatErrorMessage(err)}`,
+    )
+  }
+
+  return false
 }
 
 /**
- * Attach LLBot `bot/status`, `bot/message`, and `bot/event` listeners to forward
+ * Attaches LLBot `bot/status`, `bot/message`, and `bot/event` listeners to forward
  * bot lifecycle and messages into the connected sealdice-core sidecar.
  */
 export function attachBotBridge(
   ctx: Context,
-  configOrGetter: Config | (() => Config),
+  getConfig: () => Config,
   rpc: LoopbackRpcServer,
   referrers: ReferrerStore,
-  ai?: BotBridgeAiOptions,
+  narrationDeps?: BotBridgeAiOptions,
 ): void {
   const log = ctx.logger('sealdice:bridge')
-  const getConfig =
-    typeof configOrGetter === 'function' ? configOrGetter : () => configOrGetter
 
   ctx.on('bot/status', () => {
     if (!rpc.isConnected) return
@@ -121,13 +161,13 @@ export function attachBotBridge(
 
   ctx.on('bot/message', async (session, next) => {
     const config = getConfig()
-    if (ai) {
+    if (narrationDeps) {
       try {
         const isHandledLocally = await tryHandleAiDiceCommand(
           session,
           config.aiNarration,
-          ai.stateStore,
-          ai.engine,
+          narrationDeps.stateStore,
+          narrationDeps.engine,
         )
         if (isHandledLocally) return
       } catch (err) {
@@ -139,45 +179,15 @@ export function attachBotBridge(
       return next()
     }
 
-    const channelId = session.channelId ?? session.guildId ?? `private:${session.userId ?? ''}`
-    const referrerKey = referrers.save(session.bot.sid, channelId, session.event.referrer)
-    const inboundParams = sessionToInboundMessage(session, referrerKey)
-
-    if (ai && isCommandLikeMessage(inboundParams)) {
-      ai.contextStore.recordInboundTrigger(inboundParams, config.aiNarration.contextMessages)
-    }
-
-    try {
-      const verdict = await rpc.call<InboundMessageResult>(
-        RPC_METHOD_EVENT_MESSAGE,
-        inboundParams,
-        config.messageTimeoutMs,
-      )
-      if (verdict?.isHandled) {
-        if (config.consumeMatchedMessages) return
-      } else if (ai && config.aiNarration.contextMessages > 0 && !inboundParams.sender.isRobot) {
-        const targetId =
-          inboundParams.messageType === 'group'
-            ? inboundParams.groupId || inboundParams.channelId
-            : inboundParams.sender.userId
-        ai.contextStore.recordChatMessage(
-          inboundParams.botSid,
-          inboundParams.messageType,
-          targetId,
-          {
-            userId: inboundParams.sender.userId,
-            nickname: inboundParams.sender.nickname,
-            text: inboundParams.strippedText || inboundParams.rawText,
-            timestamp: inboundParams.timestamp,
-          },
-        )
-      }
-    } catch (err) {
-      log.warn(
-        `event.message IPC failed, falling through to next middleware: ${formatErrorMessage(err)}`,
-      )
-    }
-
+    const shouldConsume = await forwardMessageToSealDice(
+      session,
+      config,
+      rpc,
+      referrers,
+      narrationDeps,
+      log,
+    )
+    if (shouldConsume) return
     return next()
   })
 
@@ -189,16 +199,9 @@ export function attachBotBridge(
       botSid: session.bot.sid,
       type: session.type,
       groupId: session.guildId ?? '',
-      guildId: session.guildId ?? '',
-      channelId: session.channelId ?? '',
       userId: session.userId ?? '',
       operatorId: session.event.operator?.id ?? '',
-      messageId: session.messageId ?? '',
       timestamp: Math.floor((session.timestamp || Date.now()) / MS_PER_SECOND),
-      extra: {
-        userName: session.event.user?.name,
-        guildName: session.event.guild?.name,
-      },
     }
     rpc.notify(RPC_METHOD_EVENT_NOTICE, notice)
   })

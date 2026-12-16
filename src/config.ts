@@ -6,9 +6,13 @@ import type {
   AiPersonaSourceMode,
 } from './types.js'
 
+/** Default system prompt used for AI roll narration when LuckyGemini persona sync is inactive. */
 export const DEFAULT_AI_NARRATION_SYSTEM_PROMPT =
   '你是一位富有表现力的 TRPG 跑团骰娘与旁白助手。请严格尊重真实掷骰与检定结果，绝不篡改点数、属性或成功等级；用简洁生动、贴合氛围的中文写出 1~3 句个性化点评或剧情旁白，不要使用 Markdown 代码块或多余前缀。'
 
+/**
+ * Persisted AI roll narration configuration (keys kept stable for `plugins.json` compatibility).
+ */
 export interface AiNarrationConfig {
   enabled: boolean
   mode: AiNarrationMode
@@ -34,6 +38,9 @@ export interface AiNarrationConfig {
   preserveResultGuard: boolean
 }
 
+/**
+ * Persisted LuckySealDice plugin configuration (keys kept stable for `plugins.json` compatibility).
+ */
 export interface Config {
   binaryMode: 'auto' | 'manual'
   binaryPath: string
@@ -53,6 +60,7 @@ export interface Config {
   aiNarration: AiNarrationConfig
 }
 
+/** Cordis Schema definition for `Config.aiNarration`. */
 export const AiNarrationConfigSchema: Schema<AiNarrationConfig> = Schema.object({
   enabled: Schema.boolean()
     .default(false)
@@ -169,6 +177,7 @@ export const AiNarrationConfigSchema: Schema<AiNarrationConfig> = Schema.object(
     .description('「AI 融合改写」模式下校验关键骰点数值是否保留；若缺失则自动附带海豹原始结果兜底'),
 })
 
+/** Cordis Schema definition for LuckySealDice plugin settings. */
 export const Config: Schema<Config> = Schema.object({
   aiNarration: AiNarrationConfigSchema.description('AI 接管掷骰与检定自定义文案'),
 

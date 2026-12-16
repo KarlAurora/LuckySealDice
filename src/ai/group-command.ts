@@ -1,13 +1,38 @@
 import type { Session } from '@luckylillia-dev/plugin-sdk'
-import { isGroupAdmin, resolveSessionTarget } from '../bridge/session-utils.js'
+import {
+  isGroupAdmin,
+  resolveGroupName,
+  resolveSenderNickname,
+  resolveSessionTarget,
+} from '../bridge/session-utils.js'
 import type { AiNarrationConfig } from '../config.js'
 import type { AiNarrationMode } from '../types.js'
 import type { RollNarrationEngine } from './narrator.js'
 import type { AiNarrationStateStore } from './state-store.js'
 
-const AIDICE_CMD_RE = /^[.。．/]aidice(?:\s+([\s\S]*))?$/i
-const STYLE_RESET_RE = /^(?:reset|clear|清除|重置)$/i
+const AIDICE_CMD_REGEX = /^[.。．/]aidice(?:\s+([\s\S]*))?$/i
+const STYLE_RESET_REGEX = /^(?:reset|clear|清除|重置)$/i
 const MAX_STYLE_PROMPT_LENGTH = 400
+
+type CanonicalSubcommand = 'help' | 'status' | 'on' | 'off' | 'mode' | 'style' | 'reset'
+
+const SUBCOMMAND_ALIASES: Record<string, CanonicalSubcommand> = {
+  help: 'help',
+  '?': 'help',
+  帮助: 'help',
+  status: 'status',
+  状态: 'status',
+  on: 'on',
+  开启: 'on',
+  off: 'off',
+  关闭: 'off',
+  mode: 'mode',
+  模式: 'mode',
+  style: 'style',
+  风格: 'style',
+  reset: 'reset',
+  重置: 'reset',
+}
 
 function formatModeLabel(mode: AiNarrationMode): string {
   return mode === 'rewrite' ? 'AI 融合改写（保留数值）' : '保留原结果 + 附带 AI 文案'
@@ -40,9 +65,9 @@ async function handleStatusCommand(
     {
       targetType: isPrivate ? 'private' : 'group',
       groupId,
-      groupName: session.event.guild?.name ?? '',
+      groupName: resolveGroupName(session),
       userId: session.userId ?? '',
-      userName: session.event.member?.nick ?? session.event.user?.name ?? '',
+      userName: resolveSenderNickname(session),
     },
     config,
   )
@@ -112,7 +137,7 @@ async function handleStyleCommand(
       ? `本群当前风格补充：${current}\n使用 .aidice style reset 可清除。`
       : '本群尚未设置额外风格补充。\n用法：.aidice style <人设或氛围描述>'
   }
-  if (STYLE_RESET_RE.test(styleText)) {
+  if (STYLE_RESET_REGEX.test(styleText)) {
     await stateStore.setGroupOverride(groupId, { stylePrompt: undefined })
     return '已清除本群的 AI 风格补充，恢复全局系统提示词。'
   }
@@ -124,7 +149,7 @@ async function handleStyleCommand(
 }
 
 /**
- * Intercept and execute `.aidice` per-group management commands locally before
+ * Intercepts and executes `.aidice` per-group management commands locally before
  * forwarding messages to sealdice-core.
  */
 export async function tryHandleAiDiceCommand(
@@ -136,22 +161,22 @@ export async function tryHandleAiDiceCommand(
   if (!config.enableGroupCommand) return false
 
   const rawContent = (session.stripped?.content ?? session.content ?? '').trim()
-  const match = AIDICE_CMD_RE.exec(rawContent)
+  const match = AIDICE_CMD_REGEX.exec(rawContent)
   if (!match) return false
 
   const { isPrivate, groupId } = resolveSessionTarget(session)
   const argLine = (match[1] ?? '').trim()
-  const [subRaw = 'status', ...restParts] = argLine ? argLine.split(/\s+/) : ['status']
-  const subcommand = subRaw.toLowerCase()
+  const [rawSubcommand = 'status', ...subcommandArgs] = argLine ? argLine.split(/\s+/) : ['status']
+  const subcommand = SUBCOMMAND_ALIASES[rawSubcommand.toLowerCase()]
 
-  if (subcommand === 'help' || subcommand === '?' || subcommand === '帮助') {
+  if (subcommand === 'help') {
     await session.send(buildHelpText())
     return true
   }
-
-  if (subcommand === 'status' || subcommand === '状态') {
-    const reply = await handleStatusCommand(session, isPrivate, groupId, config, stateStore, engine)
-    await session.send(reply)
+  if (subcommand === 'status') {
+    await session.send(
+      await handleStatusCommand(session, isPrivate, groupId, config, stateStore, engine),
+    )
     return true
   }
 
@@ -161,39 +186,32 @@ export async function tryHandleAiDiceCommand(
     )
     return true
   }
-
   if (config.requireAdminForGroupCommand && !isGroupAdmin(session)) {
     await session.send('仅群主或管理员可以修改本群的 AI 掷骰文案设置。')
     return true
   }
 
-  if (subcommand === 'on' || subcommand === '开启') {
-    await session.send(await handleToggleCommand(groupId, true, config, stateStore, engine))
-    return true
+  switch (subcommand) {
+    case 'on':
+      await session.send(await handleToggleCommand(groupId, true, config, stateStore, engine))
+      return true
+    case 'off':
+      await session.send(await handleToggleCommand(groupId, false, config, stateStore, engine))
+      return true
+    case 'mode':
+      await session.send(await handleModeCommand(groupId, subcommandArgs[0] ?? '', stateStore))
+      return true
+    case 'style': {
+      const styleText = argLine.slice(rawSubcommand.length).trim()
+      await session.send(await handleStyleCommand(groupId, styleText, stateStore))
+      return true
+    }
+    case 'reset':
+      await stateStore.resetGroupOverride(groupId)
+      await session.send('已重置本群 AI 掷骰文案配置为插件全局默认设置。')
+      return true
+    default:
+      await session.send(`未知子指令 "${rawSubcommand}"。\n${buildHelpText()}`)
+      return true
   }
-
-  if (subcommand === 'off' || subcommand === '关闭') {
-    await session.send(await handleToggleCommand(groupId, false, config, stateStore, engine))
-    return true
-  }
-
-  if (subcommand === 'mode' || subcommand === '模式') {
-    await session.send(await handleModeCommand(groupId, restParts[0] ?? '', stateStore))
-    return true
-  }
-
-  if (subcommand === 'style' || subcommand === '风格') {
-    const styleText = argLine.slice(subRaw.length).trim()
-    await session.send(await handleStyleCommand(groupId, styleText, stateStore))
-    return true
-  }
-
-  if (subcommand === 'reset' || subcommand === '重置') {
-    await stateStore.resetGroupOverride(groupId)
-    await session.send('已重置本群 AI 掷骰文案配置为插件全局默认设置。')
-    return true
-  }
-
-  await session.send(`未知子指令 "${subRaw}"。\n${buildHelpText()}`)
-  return true
 }

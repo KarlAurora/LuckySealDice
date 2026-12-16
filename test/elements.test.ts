@@ -53,7 +53,22 @@ describe('protocol/elements', () => {
     const wire = parseSealTextToWireElements('A&#44;B &amp;#44; [CQ:at,qq=all]')
     expect(wire).toEqual([
       { type: 'text', text: 'A,B &#44; ' },
-      { type: 'at', id: 'all', all: true },
+      { type: 'at', id: 'all', isAll: true },
     ])
+  })
+
+  it('round-trips CQ file tags and inline base64 images', () => {
+    const fileWire = parseSealTextToWireElements('[CQ:file,file=https://files.test/sheet.pdf,name=sheet.pdf]')
+    expect(fileWire).toEqual([
+      { type: 'file', file: 'https://files.test/sheet.pdf', filename: 'sheet.pdf' },
+    ])
+
+    const cqText = wireElementsToSealText([
+      { type: 'image', base64: 'data:image/png;base64,aGVsbG8=' },
+      { type: 'file', url: 'https://files.test/sheet.pdf', filename: 'sheet.pdf' },
+    ])
+    expect(cqText).toBe(
+      '[CQ:image,file=base64://aGVsbG8=][CQ:file,file=https://files.test/sheet.pdf,name=sheet.pdf]',
+    )
   })
 })

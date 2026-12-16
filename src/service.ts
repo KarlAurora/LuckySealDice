@@ -13,8 +13,8 @@ import type {
   CoreHelloParams,
   CoreHelloResult,
   LLBotAiProvider,
+  NarrationOutcome,
   RollNarrationPreviewInput,
-  RollNarrationPreviewOutput,
   RollNarratorHandler,
   SealDiceCoreStatus,
   SealDiceExecuteParams,
@@ -26,7 +26,6 @@ import type {
 import { formatErrorMessage } from './utils/error.js'
 
 const MIN_CONTEXT_BUFFER_SIZE = 20
-const DEFAULT_INSTANCE_ID = 'default'
 const RPC_METHOD_HELLO = 'llbot.hello'
 const RPC_METHOD_DICE_STATUS = 'dice.status'
 const RPC_METHOD_DICE_ROLL = 'dice.roll'
@@ -89,11 +88,9 @@ export class SealDiceService extends Service {
   protected async [Service.init]() {
     const log = this.ctx.logger('sealdice')
 
-    const storageDir = await this.ctx.storage?.dir('global').catch(() => null)
-    await this.aiStateStore.init(storageDir ?? null)
-    this.rollNarrator.personaBridge.configurePaths({
-      sealdiceStorageDir: storageDir ?? null,
-    })
+    const storageDir = (await this.ctx.storage?.dir('global').catch(() => null)) ?? null
+    await this.aiStateStore.init(storageDir)
+    this.rollNarrator.personaBridge.configurePaths({ sealdiceStorageDir: storageDir })
     void this.rollNarrator.personaBridge
       .resolveStatus(this.config.aiNarration)
       .then((personaStatus) => {
@@ -116,11 +113,7 @@ export class SealDiceService extends Service {
         log.info(
           `sealdice-core ready (version=${params.coreVersion}, pid=${params.pid}, bots=${bots.length})`,
         )
-        return {
-          isOk: true,
-          instanceId: DEFAULT_INSTANCE_ID,
-          bots,
-        }
+        return { isOk: true, bots }
       },
     )
 
@@ -132,12 +125,16 @@ export class SealDiceService extends Service {
     }
 
     this.ctx.on('internal/update' as any, (nextConfig: Config) => {
-      if (nextConfig && typeof nextConfig === 'object') {
-        this.config = nextConfig
-        log.info(
-          `Config hot-updated (aiNarration.enabled=${Boolean(nextConfig.aiNarration?.enabled)}, mode=${nextConfig.aiNarration?.mode ?? 'append'}, source=${nextConfig.aiNarration?.providerSource ?? 'auto'})`,
-        )
-      }
+      if (!nextConfig || typeof nextConfig !== 'object') return
+      this.config = nextConfig
+      this.referrers.setTtlSec(nextConfig.referrerTtlSec)
+      this.chatContext.setMaxMessagesPerChannel(
+        Math.max(MIN_CONTEXT_BUFFER_SIZE, nextConfig.aiNarration.contextMessages),
+      )
+      this.rpc.setDefaultTimeoutMs(nextConfig.messageTimeoutMs)
+      log.info(
+        `Config hot-updated (aiNarration.enabled=${nextConfig.aiNarration.enabled}, mode=${nextConfig.aiNarration.mode}, source=${nextConfig.aiNarration.providerSource})`,
+      )
     })
 
     this.actionDisposers = [
@@ -249,7 +246,7 @@ export class SealDiceService extends Service {
   attachAiProvider(provider: LLBotAiProvider | null): () => void {
     const log = this.ctx.logger('sealdice:ai')
     if (provider) {
-      const names = provider.list?.().map((item) => item.name).filter(Boolean) ?? []
+      const names = provider.list().map((item) => item.name).filter(Boolean)
       log.info(
         `Attached LLBot ctx.ai provider${names.length > 0 ? ` (${names.join(', ')})` : ''}`,
       )
@@ -274,9 +271,7 @@ export class SealDiceService extends Service {
   }
 
   /** Preview AI narration output for a synthetic roll/check result without sending chat messages. */
-  async previewRollNarration(
-    input: RollNarrationPreviewInput,
-  ): Promise<RollNarrationPreviewOutput> {
+  async previewRollNarration(input: RollNarrationPreviewInput): Promise<NarrationOutcome> {
     return this.rollNarrator.preview(
       input,
       this.config.aiNarration,
